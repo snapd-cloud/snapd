@@ -1,0 +1,17 @@
+# Binaries & build artifacts
+bin/
+dist/
+/snapd
+
+# Test & coverage outputs
+coverage.out
+coverage.html
+*.test
+
+# Local env files (NEVER commit secrets)
+.env
+.env.*
+!.env.example
+
+# OS metadata
+.DS_Store

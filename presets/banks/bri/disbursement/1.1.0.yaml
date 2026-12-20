@@ -1,0 +1,108 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: PT Bank Rakyat Indonesia (Persero) Tbk
+  slug: bri
+  paymentMethod: disbursement
+  version: 1.1.0
+  description: BRI SNAP BI Interbank & Intrabank Disbursement v1.1.0 contributed from community integration reference using raw_bytes_unminified hashing.
+  status: community_contributed
+  lastChanged: "2026-12-19T00:00:00Z"
+  latestChanges: Contributed BRI Disbursement v1.1.0 preset with raw_bytes_unminified body mode.
+  source:
+    type: github_repository
+    title: Community SNAP BI Bank Integration Reference
+    url: https://github.com/snapd-cloud/snapd
+    reference: presets/bri-disbursement-v1.1.0
+    contributors:
+      - '@community-contributor'
+  topology: MUTUAL_2_WAY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: raw_bytes_unminified
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /snap/v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /snap/v1.1/transfer-interbank
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+  inboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /snap/v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  inboundCallback:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /snap/v1.1/transfer-interbank/notify
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: outbound_service_valid_synthetic
+    leg: outboundService
+    expectValid: true
+    method: POST
+    relativeUrl: /snap/v1.1/transfer-interbank
+    accessToken: synthetic-access-token-snapd-v1
+    timestamp: "2026-12-19T10:00:00+07:00"
+    body: '{"partnerReferenceNo":"SYNTH-20261219-001","amount":{"value":"150000.00","currency":"IDR"}}'
+    clientSecret: 00000000-1111-2222-3333-444444444444
+    expectedStringToSign: POST:/snap/v1.1/transfer-interbank:synthetic-access-token-snapd-v1:f099ac8b7d6e2d8c8239c6c5b05df2a87f2bea8ddabf2d786032a1e3775d247a:2026-12-19T10:00:00+07:00
+    signature: w9/5HX6Nv/wD6ciwY467b5ry5/J2AVpdE3u9hjGLuVNqYl5ya4AnUbqZ7WAoKWpkFSxQRo3AojwJgRzRle52og==
+  - name: outbound_service_tampered_amount_rejected
+    leg: outboundService
+    expectValid: false
+    method: POST
+    relativeUrl: /snap/v1.1/transfer-interbank
+    accessToken: synthetic-access-token-snapd-v1
+    timestamp: "2026-12-19T10:00:00+07:00"
+    body: '{"partnerReferenceNo":"SYNTH-20261219-001","amount":{"value":"999999.00","currency":"IDR"}}'
+    clientSecret: 00000000-1111-2222-3333-444444444444
+    signature: w9/5HX6Nv/wD6ciwY467b5ry5/J2AVpdE3u9hjGLuVNqYl5ya4AnUbqZ7WAoKWpkFSxQRo3AojwJgRzRle52og==

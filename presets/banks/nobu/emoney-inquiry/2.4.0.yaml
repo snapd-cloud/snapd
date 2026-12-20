@@ -1,0 +1,77 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: PT Bank Nationalnobu Tbk
+  slug: nobu
+  paymentMethod: emoney-inquiry
+  version: "2.4.0"
+  description: "Nobu SNAP BI Account & E-Money Inquiry specification featuring a 36-byte ASCII UUID client secret and mandatory trailing slash preservation."
+  status: snapd_verified
+  lastChanged: "2026-12-19T00:00:00Z"
+  latestChanges: "Verified against official Nobu Signature Guidance v2.4 Section C reference golden vector."
+  source:
+    type: pdf_documentation
+    title: "Nobu Open API Signature Guidance v2.4"
+    reference: "Section C — Symmetric Transaction Signature Example"
+    contributors:
+      - "@snapd-maintainers"
+  topology: OUTBOUND_ONLY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: "Bearer "
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: empty_string_literal
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths: [36, 64]
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /v2.0/access-token/b2b/
+    stringToSign:
+      delimiter: "|"
+      segments: [CLIENT_KEY, TIMESTAMP]
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /v0.1/emoney/account-inquiry/
+    stringToSign:
+      delimiter: ":"
+      segments: [HTTP_METHOD, RELATIVE_URL, ACCESS_TOKEN, BODY_DIGEST, TIMESTAMP]
+bundledVectors:
+  - name: nobu_v2_4_section_c_official_golden_vector
+    leg: outboundService
+    expectValid: true
+    method: POST
+    relativeUrl: /v0.1/emoney/account-inquiry/
+    accessToken: Oh5ESxfUAgKuGQde0w3E627SGpHGJfk1F1NR8gLUFsNlPDt1kA2R2G
+    timestamp: "2022-02-25T17:13:45+07:00"
+    precomputedBodyDigest: ee73d251b890850ac6302e10b07ce76e94738abf7494f426cd40d2a0c43b06b9
+    clientSecret: 9ef0539f-b84a-4dad-98ef-bb5686006fe9
+    expectedStringToSign: "POST:/v0.1/emoney/account-inquiry/:Oh5ESxfUAgKuGQde0w3E627SGpHGJfk1F1NR8gLUFsNlPDt1kA2R2G:ee73d251b890850ac6302e10b07ce76e94738abf7494f426cd40d2a0c43b06b9:2022-02-25T17:13:45+07:00"
+    signature: "PdNqt5DmWY/pVEB20cI4L9ClQK1jJs0MB0WDb+d+iIgbTB8uNT9HXQgf/Jk7K+Zk3Q/WsJbqiOE0yYmur4+uPA=="
+  - name: nobu_v2_4_missing_trailing_slash_rejected
+    leg: outboundService
+    expectValid: false
+    method: POST
+    relativeUrl: /v0.1/emoney/account-inquiry
+    accessToken: Oh5ESxfUAgKuGQde0w3E627SGpHGJfk1F1NR8gLUFsNlPDt1kA2R2G
+    timestamp: "2022-02-25T17:13:45+07:00"
+    precomputedBodyDigest: ee73d251b890850ac6302e10b07ce76e94738abf7494f426cd40d2a0c43b06b9
+    clientSecret: 9ef0539f-b84a-4dad-98ef-bb5686006fe9
+    signature: "PdNqt5DmWY/pVEB20cI4L9ClQK1jJs0MB0WDb+d+iIgbTB8uNT9HXQgf/Jk7K+Zk3Q/WsJbqiOE0yYmur4+uPA=="

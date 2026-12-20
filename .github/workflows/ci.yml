@@ -1,0 +1,113 @@
+name: CI
+
+# Pull requests into main or a release branch. Jobs run only for what the PR touches:
+#   Go files (*.go, go.mod, go.sum) -> go vet + go test -race with a 90% coverage gate
+#   presets/**                     -> snapd-cli preset verify (schema rules + golden vectors)
+on:
+  pull_request:
+    branches:
+      - main
+      - release
+      - "release/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      presets: ${{ steps.filter.outputs.presets }}
+    steps:
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            go:
+              - "**/*.go"
+              - "go.mod"
+              - "go.sum"
+            presets:
+              - "presets/**"
+
+  go-test:
+    name: Go tests
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COVERAGE_MIN: "90"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: go vet
+        run: go vet ./...
+
+      # Testcontainers starts real PostgreSQL containers through the runner's Docker daemon.
+      - name: go test (race + coverage)
+        run: go test -race -coverprofile=coverage.out -covermode=atomic ./...
+
+      - name: Enforce coverage >= ${{ env.COVERAGE_MIN }}%
+        run: |
+          total=$(go tool cover -func=coverage.out | awk '/^total:/ { sub("%", "", $3); print $3 }')
+          echo "### Coverage: ${total}% (minimum ${COVERAGE_MIN}%)" >> "$GITHUB_STEP_SUMMARY"
+          awk -v t="$total" -v m="$COVERAGE_MIN" 'BEGIN { exit !(t + 0 >= m + 0) }' || {
+            echo "::error::Total coverage ${total}% is below ${COVERAGE_MIN}%"
+            exit 1
+          }
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: coverage.out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  presets:
+    name: Preset verification
+    needs: changes
+    if: needs.changes.outputs.presets == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: snapd-cli preset verify
+        run: go run ./cmd/snapd-cli preset verify --dir presets/banks
+
+  # Single required status check for branch protection: passes when every triggered job passed
+  # (a job skipped because its files did not change counts as passed).
+  ci-ok:
+    name: CI result
+    needs: [changes, go-test, presets]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check job results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          for r in $RESULTS; do
+            case "$r" in success|skipped) ;; *) echo "::error::a CI job finished with '$r'"; exit 1 ;; esac
+          done

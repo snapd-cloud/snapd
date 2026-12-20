@@ -1,0 +1,108 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: PT Bank Central Asia Tbk
+  slug: bca
+  paymentMethod: qris-mpm
+  version: 1.0.0
+  description: BCA SNAP BI QRIS MPM v1.0.0 baseline integration using standard /openapi/v1.0/ paths without trailing slashes.
+  status: snapd_verified
+  lastChanged: "2026-12-19T00:00:00Z"
+  latestChanges: Initial BCA SNAP QRIS MPM v1.0.0 verified preset.
+  source:
+    type: web_documentation
+    title: BCA Developer Portal — SNAP QRIS MPM v1.0
+    url: https://developer.bca.co.id/documentation
+    reference: SNAP QRIS MPM v1.0
+    contributors:
+      - '@snapd-maintainers'
+  topology: MUTUAL_2_WAY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /openapi/v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /openapi/v1.0/qr/qr-mpm-generate
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+  inboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /openapi/v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  inboundCallback:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /openapi/v1.0/qr/qr-mpm-notify
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: outbound_service_valid_synthetic
+    leg: outboundService
+    expectValid: true
+    method: POST
+    relativeUrl: /openapi/v1.0/qr/qr-mpm-generate
+    accessToken: synthetic-access-token-snapd-v1
+    timestamp: "2026-12-19T10:00:00+07:00"
+    body: '{"partnerReferenceNo":"SYNTH-20261219-001","amount":{"value":"150000.00","currency":"IDR"}}'
+    clientSecret: 00000000-1111-2222-3333-444444444444
+    expectedStringToSign: POST:/openapi/v1.0/qr/qr-mpm-generate:synthetic-access-token-snapd-v1:f099ac8b7d6e2d8c8239c6c5b05df2a87f2bea8ddabf2d786032a1e3775d247a:2026-12-19T10:00:00+07:00
+    signature: QO9JeAj0Ophj30XE79/QS2oEKIuFxQuk54kuX35lenclaMATZ38RJCYo6EIFv//xzSb5lMMI3BDeeCKsbtmq8Q==
+  - name: outbound_service_tampered_amount_rejected
+    leg: outboundService
+    expectValid: false
+    method: POST
+    relativeUrl: /openapi/v1.0/qr/qr-mpm-generate
+    accessToken: synthetic-access-token-snapd-v1
+    timestamp: "2026-12-19T10:00:00+07:00"
+    body: '{"partnerReferenceNo":"SYNTH-20261219-001","amount":{"value":"999999.00","currency":"IDR"}}'
+    clientSecret: 00000000-1111-2222-3333-444444444444
+    signature: QO9JeAj0Ophj30XE79/QS2oEKIuFxQuk54kuX35lenclaMATZ38RJCYo6EIFv//xzSb5lMMI3BDeeCKsbtmq8Q==

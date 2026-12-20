@@ -1,0 +1,108 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: PT Bank Mandiri (Persero) Tbk
+  slug: mandiri
+  paymentMethod: virtual-account
+  version: 1.0.2
+  description: Bank Mandiri SNAP BI Virtual Account v1.0.2 aligned with ASPI Standar Teknis dan Keamanan SNAP v1.0.2.
+  status: snapd_verified
+  lastChanged: "2026-12-19T00:00:00Z"
+  latestChanges: Verified Mandiri Virtual Account v1.0.2 header and canonical body rules.
+  source:
+    type: web_documentation
+    title: Mandiri Developer Portal — SNAP BI Virtual Account
+    url: https://developers.bankmandiri.co.id
+    reference: ASPI SNAP v1.0.2 Baseline
+    contributors:
+      - '@snapd-maintainers'
+  topology: MUTUAL_2_WAY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /openapi/v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /openapi/v1.0/transfer-va/inquiry-status
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+  inboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /openapi/v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  inboundCallback:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /openapi/v1.0/transfer-va/payment
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: outbound_service_valid_synthetic
+    leg: outboundService
+    expectValid: true
+    method: POST
+    relativeUrl: /openapi/v1.0/transfer-va/inquiry-status
+    accessToken: synthetic-access-token-snapd-v1
+    timestamp: "2026-12-19T10:00:00+07:00"
+    body: '{"partnerReferenceNo":"SYNTH-20261219-001","amount":{"value":"150000.00","currency":"IDR"}}'
+    clientSecret: 00000000-1111-2222-3333-444444444444
+    expectedStringToSign: POST:/openapi/v1.0/transfer-va/inquiry-status:synthetic-access-token-snapd-v1:f099ac8b7d6e2d8c8239c6c5b05df2a87f2bea8ddabf2d786032a1e3775d247a:2026-12-19T10:00:00+07:00
+    signature: Ua7S8BdPoSCZ6UrUnS8sKY22b/ZLihvLlaoDVglaJ7UqzlBFG17HGjMVZqF30hQwzZuxnteY1CoKyQLh9eeaiA==
+  - name: outbound_service_tampered_amount_rejected
+    leg: outboundService
+    expectValid: false
+    method: POST
+    relativeUrl: /openapi/v1.0/transfer-va/inquiry-status
+    accessToken: synthetic-access-token-snapd-v1
+    timestamp: "2026-12-19T10:00:00+07:00"
+    body: '{"partnerReferenceNo":"SYNTH-20261219-001","amount":{"value":"999999.00","currency":"IDR"}}'
+    clientSecret: 00000000-1111-2222-3333-444444444444
+    signature: Ua7S8BdPoSCZ6UrUnS8sKY22b/ZLihvLlaoDVglaJ7UqzlBFG17HGjMVZqF30hQwzZuxnteY1CoKyQLh9eeaiA==

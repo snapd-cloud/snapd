@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://snapd.cloud/schemas/snapd-preset-v1.schema.json",
+  "title": "snapd BankPreset v1",
+  "description": "Declarative non-Turing-complete SNAP BI bank preset specification supporting multiple payment methods and specification versions per bank.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "wireRules", "legs", "bundledVectors"],
+  "properties": {
+    "apiVersion": { "const": "snapd.cloud/v1" },
+    "kind": { "const": "BankPreset" },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bankName", "slug", "paymentMethod", "version", "description", "status", "lastChanged", "latestChanges", "source", "topology"],
+      "properties": {
+        "bankName": { "type": "string", "minLength": 1 },
+        "slug": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+        "paymentMethod": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+        "version": { "type": "string", "pattern": "^[0-9A-Za-z]+(?:[._-][0-9A-Za-z]+)*$" },
+        "description": { "type": "string", "minLength": 1 },
+        "status": {
+          "type": "string",
+          "enum": ["snapd_verified", "community_contributed", "draft", "deprecated"]
+        },
+        "lastChanged": { "type": "string", "format": "date-time" },
+        "latestChanges": { "type": "string", "minLength": 1 },
+        "topology": {
+          "type": "string",
+          "enum": ["MUTUAL_2_WAY", "OUTBOUND_ONLY", "INBOUND_ONLY"]
+        },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "title"],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": ["pdf_documentation", "web_documentation", "github_repository", "official_sandbox_uat"]
+            },
+            "title": { "type": "string", "minLength": 1 },
+            "url": { "type": "string" },
+            "reference": { "type": "string" },
+            "contributors": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        },
+        "changelog": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["date", "summary"],
+            "properties": {
+              "date": { "type": "string" },
+              "author": { "type": "string" },
+              "summary": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "wireRules": { "type": "object" },
+    "legs": { "type": "object" },
+    "bundledVectors": {
+      "type": "array",
+      "minItems": 2
+    }
+  }
+}

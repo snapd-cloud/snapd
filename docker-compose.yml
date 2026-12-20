@@ -1,0 +1,36 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: snapd
+      POSTGRES_USER: snapd
+      POSTGRES_PASSWORD: snapd_local_dev_password
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U snapd -d snapd"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  snapd:
+    # Builds the local checkout. To run a published release instead, replace `build:` with
+    # `image: ghcr.io/snapd-cloud/snapd:<version>`.
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["serve"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SNAP_DATABASE_URL: postgres://snapd:snapd_local_dev_password@postgres:5432/snapd?sslmode=disable
+      SNAP_KMS_PROVIDER: local-vault
+      SNAP_KMS_KEY_ID: snapd-local-kek-v1
+      # Replace this 32-byte (64-hex) development master key in staging/self-hosted deployments:
+      SNAP_KMS_MASTER_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      SNAP_PRESETS_DIR: /app/presets/banks
+      SNAP_HTTP_ADDR: ":8080"
+      SNAP_ADMIN_TOKEN: "change_me_admin_token"
+    ports:
+      - "8080:8080"
