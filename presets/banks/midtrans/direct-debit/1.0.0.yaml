@@ -1,0 +1,125 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "PT Midtrans"
+  slug: midtrans
+  paymentMethod: direct-debit
+  version: "1.0.0"
+  description: "Midtrans BI-SNAP Core API, merchant to Midtrans. B2B token POST /v1.0/access-token/b2b signed SHA256withRSA over X-CLIENT-KEY|X-TIMESTAMP (X-CLIENT-KEY is the Midtrans Client ID, e.g. G1234325-SNAP). Transactional calls (direct debit payment-host-to-host, registration-account-binding) signed HMAC-SHA512 with the 32-byte Midtrans client secret over METHOD:path:accessToken:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP. X-DEVICE-ID is mandatory on transactional calls. Hosts: merchants.sbx.midtrans.com (sandbox) and merchants.midtrans.com (production); Get Auth Code uses merchants-app.*. Notifications to the merchant (/v1.0/debit/notify, /v1.0/qr/qr-mpm-notify on the merchant domain) are not modelled because the docs do not describe how they are signed. Both bundled positive vectors are the official samples from the Midtrans docs; the transactional sample publishes only the body digest, so it uses precomputedBodyDigest."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added Midtrans BI-SNAP direct debit preset with the official Access Token and Transactional signature samples."
+  source:
+    type: web_documentation
+    title: "Midtrans BI-SNAP Core API: Signature Generation"
+    url: https://docs.midtrans.com/reference/signature-generation
+    reference: "Access Token (asymmetric) and Transactional (symmetric) signature samples; endpoint pattern from https://docs.midtrans.com/reference/core-api-snap-open-api-overview"
+    contributors:
+      - '@snapd-maintainers'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added Midtrans BI-SNAP direct debit preset with the official Access Token and Transactional signature samples."
+  topology: OUTBOUND_ONLY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+      - X-DEVICE-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 32
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /v1.0/debit/payment-host-to-host
+      - POST /v1.0/registration-account-binding
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundB2BToken_valid_official_midtrans_sample"
+    leg: "outboundB2BToken"
+    expectValid: true
+    clientKey: "G1234325-SNAP"
+    timestamp: "2023-07-31T07:10:00+07:00"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlWbtlh3eM+bW3n5AFj42
+      wddC4L7tQqbLiCFbTv8K67yng9iwK5mEn+UMXiRhvB2JVWFafCPPxFamsiVG3Mjn
+      eGjC0BYgmpmw4qXnAnyO3nCdCuPtmZ3ljhKvSTPdWZxrcLi1Xa9V/+Pzb8hrjb5i
+      wMn6SZFNeMmZYgFKiSeueo6TPln2PoTqXCzs1HtsM8eUVe8GAsjJe/3dYl992nyX
+      OpG21GgNu8o5T3WOptPg6GdDTWkTWUu483yRbVVy04Pz4L8DDZTDv+WcsAViDn1r
+      A/jB1Auj/UGKx2ovGcBH/a/hor5TbABbODU6cPTHT54K3sSZtvZNV4eFDB1f/4wd
+      fwIDAQAB
+      -----END PUBLIC KEY-----
+    expectedStringToSign: "G1234325-SNAP|2023-07-31T07:10:00+07:00"
+    signature: "iv5YorKVVFOFS59l0HChDvPe+HeoE/jY5CfVgCg5i16nj5/DVnKg49ilkv8PyeU7y38apHhgO+cUrvkfUs5BhDD69yLn7xp8hzN9RcR0UDy5+nCrQ3GGCVSzZJvlEXN+TB0j4Q6pMsjrq4+YRoyDa4mTlsjJTU9aGjLRFBYgY4MyMQ5x11JyLnoFwbS8TJ5e/q4mUozrp49VyHe7OQSFnJNwvMSFrDyAIxoOK0IZQIlY29PaDIFcWoR+RJAY42H2FryjJcPpNfeercbkj9jsBLV3wmEKiNoN6lgFFLk5QicDnAAQzL45s92EYeCqDNuTTJOydaJbUqEo1d/ZPVNBtQ=="
+  - name: "outboundB2BToken_other_client_key_rejected"
+    leg: "outboundB2BToken"
+    expectValid: false
+    clientKey: "G1234326-SNAP"
+    timestamp: "2023-07-31T07:10:00+07:00"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlWbtlh3eM+bW3n5AFj42
+      wddC4L7tQqbLiCFbTv8K67yng9iwK5mEn+UMXiRhvB2JVWFafCPPxFamsiVG3Mjn
+      eGjC0BYgmpmw4qXnAnyO3nCdCuPtmZ3ljhKvSTPdWZxrcLi1Xa9V/+Pzb8hrjb5i
+      wMn6SZFNeMmZYgFKiSeueo6TPln2PoTqXCzs1HtsM8eUVe8GAsjJe/3dYl992nyX
+      OpG21GgNu8o5T3WOptPg6GdDTWkTWUu483yRbVVy04Pz4L8DDZTDv+WcsAViDn1r
+      A/jB1Auj/UGKx2ovGcBH/a/hor5TbABbODU6cPTHT54K3sSZtvZNV4eFDB1f/4wd
+      fwIDAQAB
+      -----END PUBLIC KEY-----
+    signature: "iv5YorKVVFOFS59l0HChDvPe+HeoE/jY5CfVgCg5i16nj5/DVnKg49ilkv8PyeU7y38apHhgO+cUrvkfUs5BhDD69yLn7xp8hzN9RcR0UDy5+nCrQ3GGCVSzZJvlEXN+TB0j4Q6pMsjrq4+YRoyDa4mTlsjJTU9aGjLRFBYgY4MyMQ5x11JyLnoFwbS8TJ5e/q4mUozrp49VyHe7OQSFnJNwvMSFrDyAIxoOK0IZQIlY29PaDIFcWoR+RJAY42H2FryjJcPpNfeercbkj9jsBLV3wmEKiNoN6lgFFLk5QicDnAAQzL45s92EYeCqDNuTTJOydaJbUqEo1d/ZPVNBtQ=="
+  - name: "outboundService_valid_official_midtrans_sample"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/v1.0/debit/payment-host-to-host"
+    accessToken: "gp9HjjEj813Y9JGoqwOeOPWbnt4CupvIJbU1Mmu4a11MNDZ7Sg5u9a"
+    timestamp: "2020-01-01T00:00:00+07:00"
+    precomputedBodyDigest: "56fa5f4999ad8014de49d7898c1d1d53472569db8999de3c1b752a0dd181e98c"
+    clientSecret: "fdppqbF5wq7vVegyvsV1CROMv646nJ7A"
+    expectedStringToSign: "POST:/v1.0/debit/payment-host-to-host:gp9HjjEj813Y9JGoqwOeOPWbnt4CupvIJbU1Mmu4a11MNDZ7Sg5u9a:56fa5f4999ad8014de49d7898c1d1d53472569db8999de3c1b752a0dd181e98c:2020-01-01T00:00:00+07:00"
+    signature: "FSlidRHe4ow9qppNifGVQNcdv67lBjgCiP0BHylh+IKXo4fs2rHaGsFNUY0N8t0rPlZs4iAHAOCDklnCccwuJw=="
+  - name: "outboundService_other_body_digest_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/v1.0/debit/payment-host-to-host"
+    accessToken: "gp9HjjEj813Y9JGoqwOeOPWbnt4CupvIJbU1Mmu4a11MNDZ7Sg5u9a"
+    timestamp: "2020-01-01T00:00:00+07:00"
+    precomputedBodyDigest: "56fa5f4999ad8014de49d7898c1d1d53472569db8999de3c1b752a0dd181e98d"
+    clientSecret: "fdppqbF5wq7vVegyvsV1CROMv646nJ7A"
+    signature: "FSlidRHe4ow9qppNifGVQNcdv67lBjgCiP0BHylh+IKXo4fs2rHaGsFNUY0N8t0rPlZs4iAHAOCDklnCccwuJw=="

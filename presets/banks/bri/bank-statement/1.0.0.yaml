@@ -1,0 +1,125 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "PT Bank Rakyat Indonesia (Persero) Tbk"
+  slug: bri
+  paymentMethod: bank-statement
+  version: "1.0.0"
+  description: "BRI SNAP BI B2B token (POST /snap/v1.0/access-token/b2b) and Bank Statement. BRI quirk: the B2B X-TIMESTAMP carries milliseconds (yyyy-MM-ddTHH:mm:ss.000+07:00) and the RSA-SHA256 signature covers X-CLIENT-KEY|X-TIMESTAMP with that exact string, so a timestamp without .000 fails. DRAFT: the source sends Bank Statement to /openapi/transactions/v2.0/bank-statement, the same path as its Mandiri client, which does not match BRI's /snap/v1.0/ prefix. Confirm the path against BRI's API portal before marking this preset community_contributed."
+  status: draft
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added draft BRI Bank Statement preset from otnansirk/php-snap-bi with millisecond B2B timestamp vectors; service path pending confirmation."
+  source:
+    type: github_repository
+    title: "otnansirk/php-snap-bi (PHP SNAP BI wrapper, MIT)"
+    url: https://github.com/otnansirk/php-snap-bi
+    reference: "commit 842ea2e4a4aeb57266b3129d0007dd4549b785ea; src/Services/BRI/Traits/HasAccessToken.php, HasTransaction.php"
+    contributors:
+      - '@snapd-maintainers'
+      - '@otnansirk'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added draft BRI Bank Statement preset from otnansirk/php-snap-bi with millisecond B2B timestamp vectors; service path pending confirmation."
+  topology: OUTBOUND_ONLY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /snap/v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /openapi/transactions/v2.0/bank-statement
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundB2BToken_valid_synthetic"
+    leg: "outboundB2BToken"
+    expectValid: true
+    clientKey: "synthetic-client-key-snapd-v1"
+    timestamp: "2026-12-20T10:00:00.000+07:00"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyLd8iA0FvGvrxPPMWJy7
+      Z1cw0rLm2ee7PukstUtIUaZrsQi/oFeZ4cZ6Z+KHfLbauGFjk+kYWfygFMtXPxfD
+      K/vb8mD0MLRThRHSqOzSi/8Y4g9ai9lTe9n6CpXK2b8weZ2KKL+iL2u163ilOTel
+      uwdDa2Vjf+/I6GMaDzRHwPtzOfgj+dIf0YOMMB/bYatOyYBEI3+Te0bCJTaEe3Wo
+      Ah65H4CoWhKivoRqhVESLeSXu11ME6vZoVFDVw/ptFa6K0RdoM7NM2bAXU5QdvUC
+      fOlGAGkP99SQJMsNkebXO9mXEYSa9oj8DpXnYFl9IRA6PE/NxQ2iqIIl0AQdZa/9
+      WQIDAQAB
+      -----END PUBLIC KEY-----
+    expectedStringToSign: "synthetic-client-key-snapd-v1|2026-12-20T10:00:00.000+07:00"
+    signature: "Wd0QeAENr3WRC1aIk1IQSCYx7QkFKUiIGvcrpx4e9f5YKfTEa5ysyYuyXXbwNqLcEdwK1Pq/cJCgXUiXt0Kjf38g9zeeGtnJkXgOkpnYJ/wnqkLI9PTb2Je8VynYwWh+ckBvlqWAnIXQEf6UUGr3DM4SeC5KpyLEpOsAxJFezGv8h3Gf8lIgPozWu4y1wT3CRAYsKIRjvo0DOcjxtI6yM3k5gKsalkrZvH2LO1oKh41jlqcFe++W8AYqiPhWi7NCiurgtNib6swwRivOI3/NFZygoYwotKO5gllSMDSbqRb3ZqJI8pwTIsyJ8Eos9rdyntLo/YMRYSwHrHSMwJ3lvQ=="
+  - name: "outboundB2BToken_wrong_timestamp_format_rejected"
+    leg: "outboundB2BToken"
+    expectValid: false
+    clientKey: "synthetic-client-key-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyLd8iA0FvGvrxPPMWJy7
+      Z1cw0rLm2ee7PukstUtIUaZrsQi/oFeZ4cZ6Z+KHfLbauGFjk+kYWfygFMtXPxfD
+      K/vb8mD0MLRThRHSqOzSi/8Y4g9ai9lTe9n6CpXK2b8weZ2KKL+iL2u163ilOTel
+      uwdDa2Vjf+/I6GMaDzRHwPtzOfgj+dIf0YOMMB/bYatOyYBEI3+Te0bCJTaEe3Wo
+      Ah65H4CoWhKivoRqhVESLeSXu11ME6vZoVFDVw/ptFa6K0RdoM7NM2bAXU5QdvUC
+      fOlGAGkP99SQJMsNkebXO9mXEYSa9oj8DpXnYFl9IRA6PE/NxQ2iqIIl0AQdZa/9
+      WQIDAQAB
+      -----END PUBLIC KEY-----
+    signature: "Wd0QeAENr3WRC1aIk1IQSCYx7QkFKUiIGvcrpx4e9f5YKfTEa5ysyYuyXXbwNqLcEdwK1Pq/cJCgXUiXt0Kjf38g9zeeGtnJkXgOkpnYJ/wnqkLI9PTb2Je8VynYwWh+ckBvlqWAnIXQEf6UUGr3DM4SeC5KpyLEpOsAxJFezGv8h3Gf8lIgPozWu4y1wT3CRAYsKIRjvo0DOcjxtI6yM3k5gKsalkrZvH2LO1oKh41jlqcFe++W8AYqiPhWi7NCiurgtNib6swwRivOI3/NFZygoYwotKO5gllSMDSbqRb3ZqJI8pwTIsyJ8Eos9rdyntLo/YMRYSwHrHSMwJ3lvQ=="
+  - name: "outboundService_valid_synthetic"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/openapi/transactions/v2.0/bank-statement"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"accountNo\":\"0000000001\",\"fromDateTime\":\"2026-12-01T00:00:00+07:00\",\"toDateTime\":\"2026-12-20T00:00:00+07:00\",\"bankCardToken\":\"\"}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    expectedStringToSign: "POST:/openapi/transactions/v2.0/bank-statement:synthetic-access-token-snapd-v1:37c11853b855a1a178499b8f7964ee893a82bdb9416e0de4e13afcbce5aa17a1:2026-12-20T10:00:00+07:00"
+    signature: "BC2SdS2kMnnSIGNPSEOKpJk5k6Id9hFJGpuRSlPOm03zH+OXerF/cYBZC1T2KGl0DYrP4kzSHv8vuC10HcyBDw=="
+  - name: "outboundService_tampered_body_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/openapi/transactions/v2.0/bank-statement"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"accountNo\":\"0000000009\",\"fromDateTime\":\"2026-12-01T00:00:00+07:00\",\"toDateTime\":\"2026-12-20T00:00:00+07:00\",\"bankCardToken\":\"\"}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    signature: "BC2SdS2kMnnSIGNPSEOKpJk5k6Id9hFJGpuRSlPOm03zH+OXerF/cYBZC1T2KGl0DYrP4kzSHv8vuC10HcyBDw=="

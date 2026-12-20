@@ -1,0 +1,93 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "PT Bank Central Asia Tbk"
+  slug: bca
+  paymentMethod: account-inquiry
+  version: "1.0.0"
+  description: "BCA SNAP BI Account Inquiry for BCA accounts (POST /openapi/v1.0/account-inquiry-internal) and other-bank accounts (POST /openapi/v1.0/account-inquiry-external). BCA B2B token: POST /openapi/v1.0/access-token/b2b signed RSA-SHA256 over X-CLIENT-KEY|X-TIMESTAMP (ISO-8601 to the second, +07:00). Service calls: HMAC-SHA512 over METHOD:path:accessToken:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP, no trailing slash. Sandbox host https://sandbox.bca.co.id."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added BCA internal/external Account Inquiry preset from otnansirk/php-snap-bi."
+  source:
+    type: github_repository
+    title: "otnansirk/php-snap-bi (PHP SNAP BI wrapper, MIT)"
+    url: https://github.com/otnansirk/php-snap-bi
+    reference: "commit 842ea2e4a4aeb57266b3129d0007dd4549b785ea; src/Services/BCA/Traits/HasTransaction.php"
+    contributors:
+      - '@snapd-maintainers'
+      - '@otnansirk'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added BCA internal/external Account Inquiry preset from otnansirk/php-snap-bi."
+  topology: OUTBOUND_ONLY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /openapi/v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /openapi/v1.0/account-inquiry-internal
+      - POST /openapi/v1.0/account-inquiry-external
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundService_valid_synthetic"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/openapi/v1.0/account-inquiry-internal"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"beneficiaryAccountNo\":\"0000000002\"}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    expectedStringToSign: "POST:/openapi/v1.0/account-inquiry-internal:synthetic-access-token-snapd-v1:6fcb552a25bd5721e928fa1e0441ce8626f1ebc68c04618e4630d73fd0aae90a:2026-12-20T10:00:00+07:00"
+    signature: "DjpT6HlK8eyrapjRcUNOyex16DgJoBAc1+OgSrIaaZebwyMGOBcZuoQUxH0QBE2Be2K0q9a0M3DcsPlSFNDQSQ=="
+  - name: "outboundService_tampered_body_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/openapi/v1.0/account-inquiry-internal"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"beneficiaryAccountNo\":\"0000000099\"}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    signature: "DjpT6HlK8eyrapjRcUNOyex16DgJoBAc1+OgSrIaaZebwyMGOBcZuoQUxH0QBE2Be2K0q9a0M3DcsPlSFNDQSQ=="

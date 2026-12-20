@@ -1,0 +1,92 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "PT Bank Mandiri (Persero) Tbk"
+  slug: mandiri
+  paymentMethod: bank-statement
+  version: "2.0.0"
+  description: "Bank Mandiri SNAP BI Bank Statement (POST /openapi/transactions/v2.0/bank-statement). The B2B token endpoint is POST /openapi/auth/v2.0/access-token/b2b: Mandiri puts a product segment (auth, transactions) before the /v2.0/ version segment. B2B signed RSA-SHA256 over X-CLIENT-KEY|X-TIMESTAMP; service signed HMAC-SHA512 over METHOD:path:accessToken:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added Mandiri Bank Statement v2.0 preset from otnansirk/php-snap-bi."
+  source:
+    type: github_repository
+    title: "otnansirk/php-snap-bi (PHP SNAP BI wrapper, MIT)"
+    url: https://github.com/otnansirk/php-snap-bi
+    reference: "commit 842ea2e4a4aeb57266b3129d0007dd4549b785ea; src/Services/Mandiri/Traits/HasAccessToken.php, HasTransaction.php"
+    contributors:
+      - '@snapd-maintainers'
+      - '@otnansirk'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added Mandiri Bank Statement v2.0 preset from otnansirk/php-snap-bi."
+  topology: OUTBOUND_ONLY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /openapi/auth/v2.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /openapi/transactions/v2.0/bank-statement
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundService_valid_synthetic"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/openapi/transactions/v2.0/bank-statement"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"accountNo\":\"0000000001\",\"fromDateTime\":\"2026-12-01T00:00:00+07:00\",\"toDateTime\":\"2026-12-20T00:00:00+07:00\",\"bankCardToken\":\"\"}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    expectedStringToSign: "POST:/openapi/transactions/v2.0/bank-statement:synthetic-access-token-snapd-v1:37c11853b855a1a178499b8f7964ee893a82bdb9416e0de4e13afcbce5aa17a1:2026-12-20T10:00:00+07:00"
+    signature: "BC2SdS2kMnnSIGNPSEOKpJk5k6Id9hFJGpuRSlPOm03zH+OXerF/cYBZC1T2KGl0DYrP4kzSHv8vuC10HcyBDw=="
+  - name: "outboundService_tampered_body_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/openapi/transactions/v2.0/bank-statement"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"accountNo\":\"0000000009\",\"fromDateTime\":\"2026-12-01T00:00:00+07:00\",\"toDateTime\":\"2026-12-20T00:00:00+07:00\",\"bankCardToken\":\"\"}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    signature: "BC2SdS2kMnnSIGNPSEOKpJk5k6Id9hFJGpuRSlPOm03zH+OXerF/cYBZC1T2KGl0DYrP4kzSHv8vuC10HcyBDw=="

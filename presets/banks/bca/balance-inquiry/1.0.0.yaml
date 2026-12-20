@@ -1,0 +1,92 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "PT Bank Central Asia Tbk"
+  slug: bca
+  paymentMethod: balance-inquiry
+  version: "1.0.0"
+  description: "BCA SNAP BI Balance Inquiry (POST /openapi/v1.0/balance-inquiry). BCA B2B token: POST /openapi/v1.0/access-token/b2b signed RSA-SHA256 over X-CLIENT-KEY|X-TIMESTAMP (ISO-8601 to the second, +07:00). Service calls: HMAC-SHA512 over METHOD:path:accessToken:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP, no trailing slash. Sandbox host https://sandbox.bca.co.id. The Python client signs the exact json.dumps(separators=(',', ':')) bytes it sends."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added BCA Balance Inquiry preset from tentendigital-id/Snap-BCA-API (getBalance), cross-checked with otnansirk/php-snap-bi."
+  source:
+    type: github_repository
+    title: "tentendigital-id/Snap-BCA-API (Python SNAP BCA client, GPL-3.0)"
+    url: https://github.com/tentendigital-id/Snap-BCA-API
+    reference: "commit 4ea2fd0ac5c52b34a70eb4ed1d6f56974318ab49, snap_bca_api/bca.py; cross-checked with otnansirk/php-snap-bi src/Services/BCA/Traits/HasTransaction.php"
+    contributors:
+      - '@snapd-maintainers'
+      - '@tentendigital-id'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added BCA Balance Inquiry preset from tentendigital-id/Snap-BCA-API (getBalance), cross-checked with otnansirk/php-snap-bi."
+  topology: OUTBOUND_ONLY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /openapi/v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /openapi/v1.0/balance-inquiry
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundService_valid_synthetic"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/openapi/v1.0/balance-inquiry"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"accountNo\":\"0000000001\"}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    expectedStringToSign: "POST:/openapi/v1.0/balance-inquiry:synthetic-access-token-snapd-v1:50d95f255f5a46b7f4779d941300d09a74b172618ce7c9388b6f7864c8e9a034:2026-12-20T10:00:00+07:00"
+    signature: "CpZoatvL4uIUXv4ym5xNLBKbSsp3OKkaUQASMr8cnlP0ZibWUr1b6VMKXJetpr1KE0xDUpFqORA3tZ+BN+jVnQ=="
+  - name: "outboundService_tampered_body_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/openapi/v1.0/balance-inquiry"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"accountNo\":\"0000000009\"}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    signature: "CpZoatvL4uIUXv4ym5xNLBKbSsp3OKkaUQASMr8cnlP0ZibWUr1b6VMKXJetpr1KE0xDUpFqORA3tZ+BN+jVnQ=="

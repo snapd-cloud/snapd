@@ -1,0 +1,140 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "Duitku"
+  slug: duitku
+  paymentMethod: qris-mpm
+  version: "1.0.0"
+  description: "Duitku SNAP QRIS MPM: qr-mpm-generate and qr-mpm-query under /merchant/qris/v1.0/qr/, and Duitku's payment notification to POST <merchant>/v1.0/qr/qr-mpm-notify. Duitku is the PJP; the merchant calls Duitku at https://snapdev.duitku.com (sandbox) or https://snap.duitku.com (production). B2B token POST /auth/v1.0/access-token/b2b signed SHA256withRSA over X-CLIENT-KEY|X-TIMESTAMP. The docs say X-CLIENT-KEY is the client key, while their sample code signs the partner ID; use whatever value is sent in X-CLIENT-KEY. Their axios sample appends a trailing slash to the token URL; send exactly the allowlisted path. Service calls carry a per-product prefix (/merchant/<product>/v1.0/...) and are signed HMAC-SHA512 over METHOD:path:accessToken:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP. Callbacks from Duitku to the merchant are signed SHA256withRSA with Duitku's key over METHOD:path:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP, without an access token; prefix the callback paths with the merchant's own base path. All vectors are synthetic: the docs publish no signature samples."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added Duitku SNAP QRIS MPM preset from the Duitku SNAP API documentation."
+  source:
+    type: web_documentation
+    title: "Duitku SNAP API Documentation"
+    url: https://docs.duitku.com/snap-api/en/
+    reference: "Access Token B2B, Virtual Account, Direct Debit, QRIS and Callback sections"
+    contributors:
+      - '@snapd-maintainers'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added Duitku SNAP QRIS MPM preset from the Duitku SNAP API documentation."
+  topology: MUTUAL_2_WAY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /auth/v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /merchant/qris/v1.0/qr/qr-mpm-generate
+      - POST /merchant/qris/v1.0/qr/qr-mpm-query
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+  inboundCallback:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /v1.0/qr/qr-mpm-notify
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundService_valid_synthetic"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/merchant/qris/v1.0/qr/qr-mpm-generate"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"amount\":{\"value\":\"150000.00\",\"currency\":\"IDR\"},\"merchantId\":\"SYNTH-MERCHANT-01\",\"validityPeriod\":\"2026-12-20T10:30:00+07:00\"}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    expectedStringToSign: "POST:/merchant/qris/v1.0/qr/qr-mpm-generate:synthetic-access-token-snapd-v1:16bf3be33147ee875d60ad5f8034a78655c0ea52370624ae5b6fb7addceb7d50:2026-12-20T10:00:00+07:00"
+    signature: "YZ9IOhmKRnhAytAxGTmDLROua2bNAyyIpTghv+0mvgmNUtRpzlQ/s4Mo8bII0YU/+MC0wdUVt6fOZxhLxf5pzw=="
+  - name: "outboundService_tampered_body_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/merchant/qris/v1.0/qr/qr-mpm-generate"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"amount\":{\"value\":\"999999.00\",\"currency\":\"IDR\"},\"merchantId\":\"SYNTH-MERCHANT-01\",\"validityPeriod\":\"2026-12-20T10:30:00+07:00\"}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    signature: "YZ9IOhmKRnhAytAxGTmDLROua2bNAyyIpTghv+0mvgmNUtRpzlQ/s4Mo8bII0YU/+MC0wdUVt6fOZxhLxf5pzw=="
+  - name: "inboundCallback_valid_synthetic"
+    leg: "inboundCallback"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/v1.0/qr/qr-mpm-notify"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"originalReferenceNo\":\"SYNTH-QR-001\",\"latestTransactionStatus\":\"00\",\"amount\":{\"value\":\"150000.00\",\"currency\":\"IDR\"}}"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    expectedStringToSign: "POST:/v1.0/qr/qr-mpm-notify:52da229da055ce4b36ef387533b30560328afcf99b7496987139f331aec0e743:2026-12-20T10:00:00+07:00"
+    signature: "AjtkjbhK4fwStnzhaXiV3W1TUf1vSJKfIc3JNFhWAjMxGtEIUu1jZ9X8em5OS1fq7jL2jSwFykjnOu3FIgPSLM5WM7Q9335h9fVwvaaRVkLvdN90RfVLZv4pfNUBsBxbcUF3khgChyNykDppM/freo6iuE7MGMRzh57UlfkB9X5a2TJqjisyYRjKE7touDIiiaAY/svSax9Fn9QzB+jLRwR2pvfbijgp3LMvc/hK+nTrb/lTLPnsuOZtL7ORf3KZ+TtdUxUpSLVIjK2+GdmsKG5KgnluXVZrFhWKq96gKClqbISFJe4+cY0V2DxM+PDM6sHFgCHHpazTpQ+nfCnWlg=="
+  - name: "inboundCallback_tampered_body_rejected"
+    leg: "inboundCallback"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/v1.0/qr/qr-mpm-notify"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"originalReferenceNo\":\"SYNTH-QR-001\",\"latestTransactionStatus\":\"00\",\"amount\":{\"value\":\"999999.00\",\"currency\":\"IDR\"}}"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    signature: "AjtkjbhK4fwStnzhaXiV3W1TUf1vSJKfIc3JNFhWAjMxGtEIUu1jZ9X8em5OS1fq7jL2jSwFykjnOu3FIgPSLM5WM7Q9335h9fVwvaaRVkLvdN90RfVLZv4pfNUBsBxbcUF3khgChyNykDppM/freo6iuE7MGMRzh57UlfkB9X5a2TJqjisyYRjKE7touDIiiaAY/svSax9Fn9QzB+jLRwR2pvfbijgp3LMvc/hK+nTrb/lTLPnsuOZtL7ORf3KZ+TtdUxUpSLVIjK2+GdmsKG5KgnluXVZrFhWKq96gKClqbISFJe4+cY0V2DxM+PDM6sHFgCHHpazTpQ+nfCnWlg=="

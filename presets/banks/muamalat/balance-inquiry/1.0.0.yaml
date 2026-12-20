@@ -1,0 +1,93 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "PT Bank Muamalat Indonesia Tbk"
+  slug: muamalat
+  paymentMethod: balance-inquiry
+  version: "1.0.0"
+  description: "Bank Muamalat SNAP BI Balance Inquiry (POST /bmi_snap/v1/balance-inquiry). DRAFT: the path comes from the collection's endpoint variables and no request in the collection calls it yet. Bank Muamalat (BMI) quirks: every path sits under /bmi_snap/v1/ (not /v1.0/), the B2B token path is /bmi_snap/v1/access/token/b2b with access/token as two segments, and the issued client secret is 88 bytes (base64 text used as raw HMAC key bytes, never decoded). B2B signed RSA-SHA256 over X-CLIENT-KEY|X-TIMESTAMP; service signed HMAC-SHA512 over METHOD:path:accessToken:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP. The sandbox also exposes /bmi_snap/v1/utilities/signature/auth and /utilities/signature/service helpers that take the private key or client secret in request headers. They are deliberately not allowlisted: snapd signs inside the vault."
+  status: draft
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added draft Bank Muamalat Balance Inquiry preset from erickfrmnsyah/bmi-snapbi-integration endpoint variables."
+  source:
+    type: github_repository
+    title: "erickfrmnsyah/bmi-snapbi-integration (Bank Muamalat SNAP BI Postman collections)"
+    url: https://github.com/erickfrmnsyah/bmi-snapbi-integration
+    reference: "commit 6c2c0aa1f369e1990243310304325ba225aa1f9c; collection variable endpoinurl-balanceinquiry"
+    contributors:
+      - '@snapd-maintainers'
+      - '@erickfrmnsyah'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added draft Bank Muamalat Balance Inquiry preset from erickfrmnsyah/bmi-snapbi-integration endpoint variables."
+  topology: OUTBOUND_ONLY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+      - 88
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /bmi_snap/v1/access/token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /bmi_snap/v1/balance-inquiry
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundService_valid_synthetic"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/bmi_snap/v1/balance-inquiry"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"bankCardToken\":\"\",\"accountNo\":\"0000000001\"}"
+    clientSecret: "c25hcGQtc3ludGhldGljLW11YW1hbGF0LWNsaWVudC1zZWNyZXQtbmV2ZXItdXNlLWluLXByb2R1Y3Rpb24hIQ=="
+    expectedStringToSign: "POST:/bmi_snap/v1/balance-inquiry:synthetic-access-token-snapd-v1:57df551ae0e71add4b8f2aa99ae3badb114397e20513b52f6b5bee3011164a7a:2026-12-20T10:00:00+07:00"
+    signature: "hiJ/xySXcaaqx68sthyJWVLzPULF8ej+6FuzQLA636BBw2ErSBL8hNv4CZ/yH+aGI4oo6rd2uzHvTM7/wKxu4g=="
+  - name: "outboundService_tampered_body_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/bmi_snap/v1/balance-inquiry"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"bankCardToken\":\"\",\"accountNo\":\"0000000009\"}"
+    clientSecret: "c25hcGQtc3ludGhldGljLW11YW1hbGF0LWNsaWVudC1zZWNyZXQtbmV2ZXItdXNlLWluLXByb2R1Y3Rpb24hIQ=="
+    signature: "hiJ/xySXcaaqx68sthyJWVLzPULF8ej+6FuzQLA636BBw2ErSBL8hNv4CZ/yH+aGI4oo6rd2uzHvTM7/wKxu4g=="

@@ -1,0 +1,126 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "Durianpay"
+  slug: durianpay
+  paymentMethod: virtual-account
+  version: "1.0.0"
+  description: "Durianpay SNAP Virtual Account, merchant to Durianpay: POST /v1.0/transfer-va/create-va, /v1.0/transfer-va/inquiry-va and /v1.0/transfer-va/update-va. B2B token POST /v1.0/access-token/b2b signed SHA256withRSA over X-CLIENT-KEY|X-TIMESTAMP; the Durianpay client key is also sent as X-PARTNER-ID, and the docs' token example uses a millisecond timestamp, which must be signed exactly as sent. Service calls signed HMAC-SHA512 over METHOD:path:accessToken:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP. The docs also show POST /v1.0/balance-inquiry, which is not part of this payment method. The docs' digest example is truncated, so all vectors are synthetic."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added Durianpay SNAP Virtual Account preset from the Durianpay SNAP preparation guide."
+  source:
+    type: web_documentation
+    title: "Durianpay: SNAP Preparation & Prerequisite"
+    url: https://docs.durianpay.id/docs/snap-preparation-prerequisite
+    reference: "Access token and signature sections; Virtual Account create/inquiry/update examples"
+    contributors:
+      - '@snapd-maintainers'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added Durianpay SNAP Virtual Account preset from the Durianpay SNAP preparation guide."
+  topology: OUTBOUND_ONLY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /v1.0/transfer-va/create-va
+      - POST /v1.0/transfer-va/inquiry-va
+      - POST /v1.0/transfer-va/update-va
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundB2BToken_valid_synthetic"
+    leg: "outboundB2BToken"
+    expectValid: true
+    clientKey: "synthetic-client-key-snapd-v1"
+    timestamp: "2026-12-20T10:00:00.123+07:00"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    expectedStringToSign: "synthetic-client-key-snapd-v1|2026-12-20T10:00:00.123+07:00"
+    signature: "bGy4QbnDygjnzULuw8zlg2opQwDP9lQFPAZYKd30SBv0RVxLdRDjmdesdLTuP5PuxyPjVdXKjlio9NWd/s6XW2EVjE6ZYxjhbUcFuriAzmp/HU/uhS/Gi1uF2qi44KDMHG06KdbM7ZMGiyqD4/IBhW48qlOQn2GUPUgJqd8kKidaBruR81+trxN0ojmD2pMonqe5mbyd5mdM9NTk/deNdGA9zNZEpn+YisHVFI0wwTEHgl/+3ySMOymBu6gxdYReaKhIgtB9rh31Gz8G0KJB5y93iuG3PKgpDQUaE1STQS7Jewja80O97czKMCrKgtVNdG+v4uAhxr9efofZgjlF9A=="
+  - name: "outboundB2BToken_wrong_timestamp_rejected"
+    leg: "outboundB2BToken"
+    expectValid: false
+    clientKey: "synthetic-client-key-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    signature: "bGy4QbnDygjnzULuw8zlg2opQwDP9lQFPAZYKd30SBv0RVxLdRDjmdesdLTuP5PuxyPjVdXKjlio9NWd/s6XW2EVjE6ZYxjhbUcFuriAzmp/HU/uhS/Gi1uF2qi44KDMHG06KdbM7ZMGiyqD4/IBhW48qlOQn2GUPUgJqd8kKidaBruR81+trxN0ojmD2pMonqe5mbyd5mdM9NTk/deNdGA9zNZEpn+YisHVFI0wwTEHgl/+3ySMOymBu6gxdYReaKhIgtB9rh31Gz8G0KJB5y93iuG3PKgpDQUaE1STQS7Jewja80O97czKMCrKgtVNdG+v4uAhxr9efofZgjlF9A=="
+  - name: "outboundService_valid_synthetic"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/v1.0/transfer-va/create-va"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerServiceId\":\"   12345\",\"customerNo\":\"000000000001\",\"virtualAccountNo\":\"   12345000000000001\",\"virtualAccountName\":\"Synthetic Customer\",\"trxId\":\"SYNTH-20261220-001\",\"totalAmount\":{\"value\":\"150000.00\",\"currency\":\"IDR\"}}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    expectedStringToSign: "POST:/v1.0/transfer-va/create-va:synthetic-access-token-snapd-v1:a0a71e906e82a6289c284ebb9ec7fa86a0e70874835a5792d4b4425ac0dd9d88:2026-12-20T10:00:00+07:00"
+    signature: "F4+SG8tRMklaN+SLNOw8vKiJtRdqJN83RGlCzSR+LAVmS4eDt27pYuGMuRRW4nwOTXiPDCg49SEhyBNib52iTQ=="
+  - name: "outboundService_tampered_body_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/v1.0/transfer-va/create-va"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerServiceId\":\"   12345\",\"customerNo\":\"000000000001\",\"virtualAccountNo\":\"   12345000000000001\",\"virtualAccountName\":\"Synthetic Customer\",\"trxId\":\"SYNTH-20261220-001\",\"totalAmount\":{\"value\":\"999999.00\",\"currency\":\"IDR\"}}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    signature: "F4+SG8tRMklaN+SLNOw8vKiJtRdqJN83RGlCzSR+LAVmS4eDt27pYuGMuRRW4nwOTXiPDCg49SEhyBNib52iTQ=="

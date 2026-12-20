@@ -3,6 +3,7 @@ package preset_test
 import (
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -353,6 +354,74 @@ func TestBundledRepositoryPresetsCatalog(t *testing.T) {
 	joined := strings.Join(methods, ",")
 	if !strings.Contains(joined, "qris-mpm@1.0.0") || !strings.Contains(joined, "qris-mpm@2.0.0") || !strings.Contains(joined, "virtual-account@1.0.0") {
 		t.Fatalf("expected multiple BCA versions and payment methods, got %s", joined)
+	}
+}
+
+// TestOfficialDocumentationPresetsCatalog verifies the presets built from public PJP and e-wallet SNAP documentation.
+//
+// Purpose: CI gate ensuring the Midtrans, NICEPAY, Faspay, Duitku, Durianpay, DOKU and DANA presets load, pass
+// their vectors, cite their documentation page, and embed the official signature samples where the docs publish one.
+// Inputs: t (*testing.T) test harness.
+// Outputs: None.
+func TestOfficialDocumentationPresetsCatalog(t *testing.T) {
+	t.Parallel()
+
+	cat := preset.NewCatalog(filepath.Join("..", "..", "presets", "banks"))
+	cases := []struct {
+		slug, method, version, url, topology string
+		officialSignature                    string
+	}{
+		{"midtrans", "direct-debit", "1.0.0", "https://docs.midtrans.com/reference/signature-generation", preset.TopologyOutboundOnly,
+			"FSlidRHe4ow9qppNifGVQNcdv67lBjgCiP0BHylh+IKXo4fs2rHaGsFNUY0N8t0rPlZs4iAHAOCDklnCccwuJw=="},
+		{"nicepay", "virtual-account", "1.0.0", "https://docs.nicepay.co.id/en/nicepay-api-snap-authentication", preset.TopologyMutual2Way,
+			"mopZ9NrDMwSN1+06feyghmH+b01rZI185o9lnheWC22hS84om3MQUTaLN7+1mpdPuAcqddd8JAxP/8OOKnMD4w=="},
+		{"faspay", "virtual-account", "1.0.0", "https://docs.faspay.co.id/merchant-integration/api-reference-1/snap/signature-snap", preset.TopologyMutual2Way,
+			"nDbaEgmkto+t9zyADVFwTmnKICKENHg/+dtGAUyoxoZr0pHBZ3KC4JrLCrXtqRqf2FbsTK2kUBlCfRjTkJ0rZ+KCPdJ/J4GszU71vf3G7Iip6nPUhG/Cxsj2dXbEojhHvBSp+gYGugTGiMbEZ4VhVLUFGMKFoi87mGRruuJdX/FXdWMd0b5+yPfthmdOTbULNzhjVNZMDCGmhQ722ua8pS5IVSZE92h0qPA352vLef/4Sbmaljxs/QyIZG7S264xnMhQ+GN4M1Gn/x32ZAqQsRA+6CoK0F1sQlwl4S1eskjoksvxbDnTWViVVWIhPylb+7bMsYT3NYxhVLnbWIQ8Y7HV4VHScyG6IOILKtvoOqY5z1w5rSSTJub3ZolJz/7jpe+/BjozkEYiiG7jn6bD/T5HWMKuub56HGP5/mbKXSVtgfA8QzlCH7574mD+xK/bteT1LPBRsQXUpiuCNCmCx4Et6ln0lJPb52PyOMP0op96OJT6636gqZci/N+j2XpovR4HAIdw5chjBY28MmYg4CBjcoXLcYcA6YSVIRQ3/iIS+uG/dfHsrxIjWxtFuDrOyPrdvhQg0BL+vF5CfKbDKs/o/3fanPGlyEyjV3Ca9/goK4SCZ3KDTmSEhPLZ9F3fMAuL6ufGQL1ZinlWuynqegDacfr1GZRcUVBSLaZI0dg="},
+		{"duitku", "virtual-account", "1.0.0", "https://docs.duitku.com/snap-api/en/", preset.TopologyMutual2Way, ""},
+		{"duitku", "direct-debit", "1.0.0", "https://docs.duitku.com/snap-api/en/", preset.TopologyMutual2Way, ""},
+		{"duitku", "qris-mpm", "1.0.0", "https://docs.duitku.com/snap-api/en/", preset.TopologyMutual2Way, ""},
+		{"durianpay", "virtual-account", "1.0.0", "https://docs.durianpay.id/docs/snap-preparation-prerequisite", preset.TopologyOutboundOnly, ""},
+		{"doku", "virtual-account", "1.0.0", "https://developers.doku.com/get-started-with-doku-api/signature-component/snap/symmetric-signature", preset.TopologyMutual2Way, ""},
+		{"dana", "balance-inquiry", "1.0.0", "https://dashboard.dana.id/api-docs-v2/api/dana-widget/optional-api/balance-inquiry", preset.TopologyOutboundOnly, ""},
+	}
+	for _, tc := range cases {
+		id := tc.slug + "/" + tc.method + "@" + tc.version
+		p, err := cat.Get(tc.slug, tc.method, tc.version)
+		if err != nil {
+			t.Fatalf("expected %s preset: %v", id, err)
+		}
+		if err := preset.VerifyVectors(p); err != nil {
+			t.Fatalf("%s vectors failed: %v", id, err)
+		}
+		src := p.Metadata.Source
+		if src.Type != preset.SourceWebDocumentation || src.URL != tc.url {
+			t.Fatalf("%s source = %s %s, want web_documentation %s", id, src.Type, src.URL, tc.url)
+		}
+		if p.Metadata.Topology != tc.topology {
+			t.Fatalf("%s topology = %s, want %s", id, p.Metadata.Topology, tc.topology)
+		}
+		if p.Metadata.Status == preset.StatusSnapdVerified {
+			t.Fatalf("%s is not checked against a live sandbox and must not be snapd_verified", id)
+		}
+		if tc.officialSignature != "" && !slices.ContainsFunc(p.BundledVectors, func(v preset.GoldenVector) bool {
+			return v.ExpectValid && v.Signature == tc.officialSignature
+		}) {
+			t.Fatalf("%s must embed the official documentation signature sample as a positive vector", id)
+		}
+	}
+
+	midtrans, _ := cat.Get("midtrans", "direct-debit", "1.0.0")
+	if !slices.Contains(midtrans.WireRules.SecretPolicy.AllowedByteLengths, 32) {
+		t.Fatalf("midtrans client secrets are 32 bytes, got allowed lengths %v", midtrans.WireRules.SecretPolicy.AllowedByteLengths)
+	}
+	nicepay, _ := cat.Get("nicepay", "virtual-account", "1.0.0")
+	if nicepay.Legs.InboundCallback == nil || nicepay.Legs.InboundCallback.Algorithm != preset.AlgorithmRSASHA256PKCS1V15 ||
+		!slices.Equal(nicepay.Legs.InboundCallback.StringToSign.Segments, []string{canonical.SegmentClientKey, canonical.SegmentTimestamp}) {
+		t.Fatalf("nicepay notifications are RSA over CLIENT_KEY|TIMESTAMP, got %+v", nicepay.Legs.InboundCallback)
+	}
+	faspay, _ := cat.Get("faspay", "virtual-account", "1.0.0")
+	if faspay.Legs.OutboundService == nil || slices.Contains(faspay.Legs.OutboundService.StringToSign.Segments, canonical.SegmentAccessToken) {
+		t.Fatalf("faspay service signatures are RSA without an access token, got %+v", faspay.Legs.OutboundService)
 	}
 }
 

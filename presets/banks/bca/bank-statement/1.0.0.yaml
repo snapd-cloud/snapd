@@ -1,0 +1,92 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "PT Bank Central Asia Tbk"
+  slug: bca
+  paymentMethod: bank-statement
+  version: "1.0.0"
+  description: "BCA SNAP BI Bank Statement / account history (POST /openapi/v1.0/bank-statement). BCA B2B token: POST /openapi/v1.0/access-token/b2b signed RSA-SHA256 over X-CLIENT-KEY|X-TIMESTAMP (ISO-8601 to the second, +07:00). Service calls: HMAC-SHA512 over METHOD:path:accessToken:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP, no trailing slash. Sandbox host https://sandbox.bca.co.id. fromDateTime/toDateTime use yyyy-MM-ddT00:00:00+07:00 and may span at most 31 days."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added BCA Bank Statement preset from tentendigital-id/Snap-BCA-API (getStatement), cross-checked with otnansirk/php-snap-bi."
+  source:
+    type: github_repository
+    title: "tentendigital-id/Snap-BCA-API (Python SNAP BCA client, GPL-3.0)"
+    url: https://github.com/tentendigital-id/Snap-BCA-API
+    reference: "commit 4ea2fd0ac5c52b34a70eb4ed1d6f56974318ab49, snap_bca_api/bca.py; cross-checked with otnansirk/php-snap-bi src/Services/BCA/Traits/HasTransaction.php"
+    contributors:
+      - '@snapd-maintainers'
+      - '@tentendigital-id'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added BCA Bank Statement preset from tentendigital-id/Snap-BCA-API (getStatement), cross-checked with otnansirk/php-snap-bi."
+  topology: OUTBOUND_ONLY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /openapi/v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /openapi/v1.0/bank-statement
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundService_valid_synthetic"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/openapi/v1.0/bank-statement"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"accountNo\":\"0000000001\",\"fromDateTime\":\"2026-12-01T00:00:00+07:00\",\"toDateTime\":\"2026-12-20T00:00:00+07:00\"}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    expectedStringToSign: "POST:/openapi/v1.0/bank-statement:synthetic-access-token-snapd-v1:b455f585b79e51c001fccca2741d56fe9ea6ce38020713674f02ee08f6fc0b9d:2026-12-20T10:00:00+07:00"
+    signature: "i4DxvAkAcNkQt9LQHGSvRYU3ISbTGHUDjLDRuToZjoEl/jzHJ9EEjPZXZ/vifKvXW0eixoYLctMWeBg0keiVlA=="
+  - name: "outboundService_tampered_body_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/openapi/v1.0/bank-statement"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"accountNo\":\"0000000001\",\"fromDateTime\":\"2026-11-01T00:00:00+07:00\",\"toDateTime\":\"2026-12-20T00:00:00+07:00\"}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    signature: "i4DxvAkAcNkQt9LQHGSvRYU3ISbTGHUDjLDRuToZjoEl/jzHJ9EEjPZXZ/vifKvXW0eixoYLctMWeBg0keiVlA=="
