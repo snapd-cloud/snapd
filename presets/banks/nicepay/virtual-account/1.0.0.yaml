@@ -1,0 +1,168 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "PT Ionpay Networks (NICEPAY)"
+  slug: nicepay
+  paymentMethod: virtual-account
+  version: "1.0.0"
+  description: "NICEPAY SNAP Virtual Account. Path quirk: every NICEPAY URL sits under /nicepay on the host (https://dev-services.nicepay.co.id/nicepay, production https://services.nicepay.co.id/nicepay; the older dev.nicepay.co.id / www.nicepay.co.id hosts are being retired), but the service string to sign uses the path after that prefix (/api/v1.0/transfer-va/create-va). Configure the base URL with /nicepay so the paths below are what gets signed. B2B token POST /v1.0/access-token/b2b (full URL .../nicepay/v1.0/access-token/b2b) signed SHA256withRSA over X-CLIENT-KEY|X-TIMESTAMP; X-CLIENT-KEY is the client ID (sandbox IONPAYTEST) and CHANNEL-ID is the client ID followed by 01. Create VA, status and delete-va signed HMAC-SHA512 over METHOD:path:accessToken:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP. Payment notifications (POST <merchant>/api/v1.0/transfer-va/payment) are signed differently: SHA256withRSA over client ID|X-TIMESTAMP with a notification key pair that is separate from the transaction one. The B2B and service positive vectors are NICEPAY's published demo samples (demo key pair and demo client secret, never valid on any environment); the notification vector is synthetic. Real client secret lengths are not published, so the allowed lengths are the snapd defaults."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added NICEPAY SNAP Virtual Account preset with the official demo B2B and symmetric signature samples."
+  source:
+    type: web_documentation
+    title: "NICEPAY API SNAP: Authentication"
+    url: https://docs.nicepay.co.id/en/nicepay-api-snap-authentication
+    reference: "Sample Demo (Asymmetric) and Symmetric demo; VA paths from nicepay-api-snap-registration-virtual-account, nicepay-api-snap-check-status-transaction-virtual-account, nicepay-api-snap-cancel-virtual-account and nicepay-api-snap-notification-virtual-account"
+    contributors:
+      - '@snapd-maintainers'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added NICEPAY SNAP Virtual Account preset with the official demo B2B and symmetric signature samples."
+  topology: MUTUAL_2_WAY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /api/v1.0/transfer-va/create-va
+      - POST /api/v1.0/transfer-va/status
+      - POST /api/v1.0/transfer-va/delete-va
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+  inboundCallback:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /api/v1.0/transfer-va/payment
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundB2BToken_valid_official_nicepay_demo"
+    leg: "outboundB2BToken"
+    expectValid: true
+    clientKey: "IONPAYTEST"
+    timestamp: "2024-12-31T10:11:40+07:00"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1NJ45mivr+sweXxNiL2Y
+      78+UydJ42FlLPJYOrhzXgKS0quj5TOCvXC//yO+N2xxn4kNgSIo+lu1zxHYN++Ek
+      rjRf3CV8xHsDGNJIM8bwb7hTDvLVa7Ijl+wTOKQDr4EYRQmaORsVT5B96IFY4v7h
+      eCSivLCxOlmFXTNEb7Ls3NiNZ7YUTn+Ij0Xzi6KFpx7TqwcmIxoO5Ak/kpKGg+In
+      hFjETZY5Tz/ydPFKNYNFsfu3WPQwNenp32447PZusbZSKvAPB/rTBJ4S5bu+zMY+
+      Wyb/B11Ux66k4oCIfAjEdp9rvS2KJtayvnDoKH+iddSTwO5bdP11H4T9R4stQ1uR
+      jwIDAQAB
+      -----END PUBLIC KEY-----
+    expectedStringToSign: "IONPAYTEST|2024-12-31T10:11:40+07:00"
+    signature: "DZ9iZR6xtWoFwFaARgo9h6mDgckZpPRLQjMTAlGqrYrJ4xah/deCsxe159H7sf9i2clJeGrsoq5ZDe4tzM+IRQhcxY47K3mYcbnPFGdP5maCC/tCCi63TScB0XUpJzpuPc4TM3G+2uIo816VcoKTXxR5v188m5yGDsGmfW4urddjI1Xor9lZdXP1c6fMH19psMN0g137GCD4tOdjeKW/gGpbvjMi0HQu9PjaJtoFxGmypdxayXfUU3VxWtSWf6AZ88UQ++iOBXfAQIX5Vtt6+fKh/1DOCEcZFe87Em1437VZcTET5dOuEXeQ+ow2PT/Or9iey0M8qQzk3Y6oWJg/sw=="
+  - name: "outboundB2BToken_other_timestamp_rejected"
+    leg: "outboundB2BToken"
+    expectValid: false
+    clientKey: "IONPAYTEST"
+    timestamp: "2024-12-31T10:11:41+07:00"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1NJ45mivr+sweXxNiL2Y
+      78+UydJ42FlLPJYOrhzXgKS0quj5TOCvXC//yO+N2xxn4kNgSIo+lu1zxHYN++Ek
+      rjRf3CV8xHsDGNJIM8bwb7hTDvLVa7Ijl+wTOKQDr4EYRQmaORsVT5B96IFY4v7h
+      eCSivLCxOlmFXTNEb7Ls3NiNZ7YUTn+Ij0Xzi6KFpx7TqwcmIxoO5Ak/kpKGg+In
+      hFjETZY5Tz/ydPFKNYNFsfu3WPQwNenp32447PZusbZSKvAPB/rTBJ4S5bu+zMY+
+      Wyb/B11Ux66k4oCIfAjEdp9rvS2KJtayvnDoKH+iddSTwO5bdP11H4T9R4stQ1uR
+      jwIDAQAB
+      -----END PUBLIC KEY-----
+    signature: "DZ9iZR6xtWoFwFaARgo9h6mDgckZpPRLQjMTAlGqrYrJ4xah/deCsxe159H7sf9i2clJeGrsoq5ZDe4tzM+IRQhcxY47K3mYcbnPFGdP5maCC/tCCi63TScB0XUpJzpuPc4TM3G+2uIo816VcoKTXxR5v188m5yGDsGmfW4urddjI1Xor9lZdXP1c6fMH19psMN0g137GCD4tOdjeKW/gGpbvjMi0HQu9PjaJtoFxGmypdxayXfUU3VxWtSWf6AZ88UQ++iOBXfAQIX5Vtt6+fKh/1DOCEcZFe87Em1437VZcTET5dOuEXeQ+ow2PT/Or9iey0M8qQzk3Y6oWJg/sw=="
+  - name: "outboundService_valid_official_nicepay_demo"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/api/v1.0/transfer-va/create-va"
+    accessToken: "DEMO_ACCESS_TOKEN_0123456789"
+    timestamp: "2024-12-31T10:11:40+07:00"
+    body: "{\"partnerServiceId\":\"\",\"customerNo\":\"\",\"virtualAccountNo\":\"\",\"virtualAccountName\":\"Jhon Doe\",\"trxId\":\"2022020100000000000001\",\"totalAmount\":{\"value\":\"10000.00\",\"currency\":\"IDR\"},\"additionalInfo\":{\"bankCd\":\"BMRI\",\"goodsNm\":\"Jhon Doe\",\"dbProcessUrl\":\"https://dev-services.nicepay.co.id/IONPAY_CLIENT/paymentResult.jsp\"}}"
+    clientSecret: "DEMO_CLIENT_SECRET_0123456789"
+    expectedStringToSign: "POST:/api/v1.0/transfer-va/create-va:DEMO_ACCESS_TOKEN_0123456789:349290ab6d7077f53cf2904fab16b673900c336d8d24cdf2b3d520adbf89cc15:2024-12-31T10:11:40+07:00"
+    signature: "mopZ9NrDMwSN1+06feyghmH+b01rZI185o9lnheWC22hS84om3MQUTaLN7+1mpdPuAcqddd8JAxP/8OOKnMD4w=="
+  - name: "outboundService_prefixed_path_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/nicepay/api/v1.0/transfer-va/create-va"
+    accessToken: "DEMO_ACCESS_TOKEN_0123456789"
+    timestamp: "2024-12-31T10:11:40+07:00"
+    body: "{\"partnerServiceId\":\"\",\"customerNo\":\"\",\"virtualAccountNo\":\"\",\"virtualAccountName\":\"Jhon Doe\",\"trxId\":\"2022020100000000000001\",\"totalAmount\":{\"value\":\"10000.00\",\"currency\":\"IDR\"},\"additionalInfo\":{\"bankCd\":\"BMRI\",\"goodsNm\":\"Jhon Doe\",\"dbProcessUrl\":\"https://dev-services.nicepay.co.id/IONPAY_CLIENT/paymentResult.jsp\"}}"
+    clientSecret: "DEMO_CLIENT_SECRET_0123456789"
+    signature: "mopZ9NrDMwSN1+06feyghmH+b01rZI185o9lnheWC22hS84om3MQUTaLN7+1mpdPuAcqddd8JAxP/8OOKnMD4w=="
+  - name: "inboundCallback_valid_synthetic"
+    leg: "inboundCallback"
+    expectValid: true
+    clientKey: "synthetic-client-key-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    expectedStringToSign: "synthetic-client-key-snapd-v1|2026-12-20T10:00:00+07:00"
+    signature: "k4ucnXdgeib+Ys9i8+FhWVE9PUvPS1agH4epjygbpAIE3e2YLlXtNABe71Z7mTk4d1Z0IuceN1SWZACuKQKF/x2hdLEMv3pleOTgQ5M3gObAi8WDZurPAZW2w8GUqwBkLBahAtUuqzFA09swU1HOePcyBpmzFnXoGTpa7kcGx3ORllPMj6Jf/ijtrRzAsikoyPTkcEdeJM0uurRD4Wh5U+YO+idJCdu7Rx0ujptnsAVNXnTJUdN2tnjvo8yTqfRpdlLOsJFQOtUt5wg8adzw1JafHyV483/GWH6/bHvjDlQ5drNoBiHd+CPj/WnT7y4tGrQcSiw6WMZjqnkKCl/o4g=="
+  - name: "inboundCallback_other_client_rejected"
+    leg: "inboundCallback"
+    expectValid: false
+    clientKey: "IONPAYTEST"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    signature: "k4ucnXdgeib+Ys9i8+FhWVE9PUvPS1agH4epjygbpAIE3e2YLlXtNABe71Z7mTk4d1Z0IuceN1SWZACuKQKF/x2hdLEMv3pleOTgQ5M3gObAi8WDZurPAZW2w8GUqwBkLBahAtUuqzFA09swU1HOePcyBpmzFnXoGTpa7kcGx3ORllPMj6Jf/ijtrRzAsikoyPTkcEdeJM0uurRD4Wh5U+YO+idJCdu7Rx0ujptnsAVNXnTJUdN2tnjvo8yTqfRpdlLOsJFQOtUt5wg8adzw1JafHyV483/GWH6/bHvjDlQ5drNoBiHd+CPj/WnT7y4tGrQcSiw6WMZjqnkKCl/o4g=="

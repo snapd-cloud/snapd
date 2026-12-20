@@ -1,0 +1,93 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "PT Bank Muamalat Indonesia Tbk"
+  slug: muamalat
+  paymentMethod: bank-statement
+  version: "1.0.0"
+  description: "Bank Muamalat SNAP BI Bank Statement (POST /bmi_snap/v1/bank-statement). fromDateTime/toDateTime are plain dates (yyyy-MM-dd) and additionalInfo.transactionType is MTR-TXNHISTORY-MITRA. Bank Muamalat (BMI) quirks: every path sits under /bmi_snap/v1/ (not /v1.0/), the B2B token path is /bmi_snap/v1/access/token/b2b with access/token as two segments, and the issued client secret is 88 bytes (base64 text used as raw HMAC key bytes, never decoded). B2B signed RSA-SHA256 over X-CLIENT-KEY|X-TIMESTAMP; service signed HMAC-SHA512 over METHOD:path:accessToken:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP. The sandbox also exposes /bmi_snap/v1/utilities/signature/auth and /utilities/signature/service helpers that take the private key or client secret in request headers. They are deliberately not allowlisted: snapd signs inside the vault."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added Bank Muamalat Bank Statement preset from erickfrmnsyah/bmi-snapbi-integration."
+  source:
+    type: github_repository
+    title: "erickfrmnsyah/bmi-snapbi-integration (Bank Muamalat SNAP BI Postman collections)"
+    url: https://github.com/erickfrmnsyah/bmi-snapbi-integration
+    reference: "commit 6c2c0aa1f369e1990243310304325ba225aa1f9c; AN NAWAWI - BANK STATEMENT SANP BI.postman_collection.json requests 3 and 7.b"
+    contributors:
+      - '@snapd-maintainers'
+      - '@erickfrmnsyah'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added Bank Muamalat Bank Statement preset from erickfrmnsyah/bmi-snapbi-integration."
+  topology: OUTBOUND_ONLY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+      - 88
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /bmi_snap/v1/access/token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /bmi_snap/v1/bank-statement
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundService_valid_synthetic"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/bmi_snap/v1/bank-statement"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"bankCardToken\":\"\",\"accountNo\":\"0000000001\",\"fromDateTime\":\"2026-12-01\",\"toDateTime\":\"2026-12-20\",\"additionalInfo\":{\"transactionType\":\"MTR-TXNHISTORY-MITRA\"}}"
+    clientSecret: "c25hcGQtc3ludGhldGljLW11YW1hbGF0LWNsaWVudC1zZWNyZXQtbmV2ZXItdXNlLWluLXByb2R1Y3Rpb24hIQ=="
+    expectedStringToSign: "POST:/bmi_snap/v1/bank-statement:synthetic-access-token-snapd-v1:c7a0756c5479145a99ada0df54b24c8e85dab8da86bc4cab2faefa1a7b3ad12d:2026-12-20T10:00:00+07:00"
+    signature: "Fx0O/8Ht8xDf7DUQx5oJw95mk3HytV+3i6ZqLXgk6lqOUsJkOc0l00iH7CBD8RmiLpqZnvp5if1yIfFiu2e9Sw=="
+  - name: "outboundService_tampered_body_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/bmi_snap/v1/bank-statement"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"bankCardToken\":\"\",\"accountNo\":\"0000000001\",\"fromDateTime\":\"2026-11-01\",\"toDateTime\":\"2026-12-20\",\"additionalInfo\":{\"transactionType\":\"MTR-TXNHISTORY-MITRA\"}}"
+    clientSecret: "c25hcGQtc3ludGhldGljLW11YW1hbGF0LWNsaWVudC1zZWNyZXQtbmV2ZXItdXNlLWluLXByb2R1Y3Rpb24hIQ=="
+    signature: "Fx0O/8Ht8xDf7DUQx5oJw95mk3HytV+3i6ZqLXgk6lqOUsJkOc0l00iH7CBD8RmiLpqZnvp5if1yIfFiu2e9Sw=="

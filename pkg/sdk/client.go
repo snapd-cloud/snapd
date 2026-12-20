@@ -76,12 +76,13 @@ type VerifyInboundInput struct {
 
 // VerifyInboundOutput reports whether the incoming Bank signature is valid along with matched key version metadata.
 type VerifyInboundOutput struct {
-	Valid             bool   `json:"valid"`
-	ReasonCode        string `json:"reasonCode"`
-	DiagnosisHint     string `json:"diagnosisHint,omitempty"`
-	Leg               string `json:"leg,omitempty"`
-	Algorithm         string `json:"algorithm,omitempty"`
-	Environment       string `json:"environment"`
+	Valid         bool   `json:"valid"`
+	ReasonCode    string `json:"reasonCode"`
+	DiagnosisHint string `json:"diagnosisHint,omitempty"`
+	Leg           string `json:"leg,omitempty"`
+	Algorithm     string `json:"algorithm,omitempty"`
+	Environment   string `json:"environment"`
+	// MatchedKeyVersion is the bank credential version whose key verified the signature (an older one during a grace window).
 	MatchedKeyVersion int    `json:"matchedKeyVersion,omitzero"`
 	RequestID         string `json:"requestId"`
 }

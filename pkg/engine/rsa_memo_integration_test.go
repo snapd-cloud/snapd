@@ -25,7 +25,7 @@ func TestB2BSignatureMemoizationAcrossRotation(t *testing.T) {
 	if _, err := eng.CreateConnection(ctx, engine.CreateConnectionRequest{Alias: "nobu-qris", BankSlug: "nobu", PaymentMethod: "qris-mpm", PresetVersion: "1.4.5"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.ConfigureEnvironment(ctx, "nobu-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
+	if _, err := eng.ConfigureCredentialEnvironment(ctx, "nobu-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
 		OutboundBaseURL:     "https://sandbox-api.nobubank.com",
 		OutboundClientKey:   "nobu-sbx-client-key",
 		OutboundPartnerID:   "partner-0071",
@@ -40,7 +40,7 @@ func TestB2BSignatureMemoizationAcrossRotation(t *testing.T) {
 	}
 	verify := func(t *testing.T, resp engine.SignedOutboundResponse) {
 		t.Helper()
-		pemStr, _, _, err := eng.ExportPublicKeyBundle(ctx, "nobu-qris", store.EnvSandbox)
+		pemStr, _, _, err := eng.ExportCredentialPublicKey(ctx, "nobu-qris", store.EnvSandbox)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -91,7 +91,7 @@ func TestB2BSignatureMemoizationAcrossRotation(t *testing.T) {
 	}
 	verify(t, other)
 
-	if _, err := eng.RotateCredential(ctx, "nobu-qris", store.EnvSandbox, engine.RotateCredentialRequest{KeyRole: store.KeyRoleOutboundRSA}); err != nil {
+	if _, err := eng.RotateBankCredential(ctx, "nobu-qris", store.EnvSandbox, engine.RotateBankCredentialRequest{RegenerateOutboundRSA: true}); err != nil {
 		t.Fatal(err)
 	}
 	rotated, err := eng.SignOutbound(ctx, key.PlaintextKey, req)

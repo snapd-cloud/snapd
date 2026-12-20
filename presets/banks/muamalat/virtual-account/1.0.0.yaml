@@ -1,0 +1,94 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "PT Bank Muamalat Indonesia Tbk"
+  slug: muamalat
+  paymentMethod: virtual-account
+  version: "1.0.0"
+  description: "Bank Muamalat SNAP BI Virtual Account (biller side): Muamalat calls the merchant. It first requests a B2B token from the merchant (RSA-SHA256 over X-CLIENT-KEY|X-TIMESTAMP, verified with Muamalat's public key), then sends inquiry (POST .../v1.0/transfer-va/inquiry) and payment (POST .../v1.0/transfer-va/payment-va, not the SNAP-standard /payment) with Authorization: Bearer and HMAC-SHA512 X-SIGNATURE. channelCode is a JSON number and trxDateTime uses the compact 20201231T235959Z form. The merchant hosts these routes under its own base path (the source used /snap/<institution>/v1.0/...), so copy this preset into the workspace and prefix the paths with the callback base you registered with Muamalat."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added Bank Muamalat inbound Virtual Account inquiry/payment-va preset from erickfrmnsyah/bmi-snapbi-integration."
+  source:
+    type: github_repository
+    title: "erickfrmnsyah/bmi-snapbi-integration (Bank Muamalat SNAP BI Postman collections)"
+    url: https://github.com/erickfrmnsyah/bmi-snapbi-integration
+    reference: "commit 6c2c0aa1f369e1990243310304325ba225aa1f9c; UIN GUSDUR - VA SNAP BI.postman_collection.json (Get Token, Inquiry, Payment)"
+    contributors:
+      - '@snapd-maintainers'
+      - '@erickfrmnsyah'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added Bank Muamalat inbound Virtual Account inquiry/payment-va preset from erickfrmnsyah/bmi-snapbi-integration."
+  topology: INBOUND_ONLY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+      - 88
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  inboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  inboundCallback:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /v1.0/transfer-va/inquiry
+      - POST /v1.0/transfer-va/payment-va
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "inboundCallback_valid_synthetic"
+    leg: "inboundCallback"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/v1.0/transfer-va/payment-va"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerServiceId\":\"8940\",\"customerNo\":\"0000000001\",\"virtualAccountNo\":\"89400000000001\",\"paymentRequestId\":\"SYNTH-20261220-001\",\"paidAmount\":{\"value\":\"150000.00\",\"currency\":\"IDR\"},\"trxDateTime\":\"20261220T030000Z\"}"
+    clientSecret: "c25hcGQtc3ludGhldGljLW11YW1hbGF0LWNsaWVudC1zZWNyZXQtbmV2ZXItdXNlLWluLXByb2R1Y3Rpb24hIQ=="
+    expectedStringToSign: "POST:/v1.0/transfer-va/payment-va:synthetic-access-token-snapd-v1:213a43f97d06d93825fb1a179fe4190ebc3ed4762c90932edb40fd2ae911f3e4:2026-12-20T10:00:00+07:00"
+    signature: "o2LctRD1szTLLzLYwNVWmgbWfUjcpdN/rsVzV4NfVnia8u9BE3A+R8F3jX8W/0d2Dl75QjzuAFU4zO+23CQ7sg=="
+  - name: "inboundCallback_tampered_body_rejected"
+    leg: "inboundCallback"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/v1.0/transfer-va/payment-va"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerServiceId\":\"8940\",\"customerNo\":\"0000000001\",\"virtualAccountNo\":\"89400000000001\",\"paymentRequestId\":\"SYNTH-20261220-001\",\"paidAmount\":{\"value\":\"999999.00\",\"currency\":\"IDR\"},\"trxDateTime\":\"20261220T030000Z\"}"
+    clientSecret: "c25hcGQtc3ludGhldGljLW11YW1hbGF0LWNsaWVudC1zZWNyZXQtbmV2ZXItdXNlLWluLXByb2R1Y3Rpb24hIQ=="
+    signature: "o2LctRD1szTLLzLYwNVWmgbWfUjcpdN/rsVzV4NfVnia8u9BE3A+R8F3jX8W/0d2Dl75QjzuAFU4zO+23CQ7sg=="

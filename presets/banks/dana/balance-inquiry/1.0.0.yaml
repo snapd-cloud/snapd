@@ -1,0 +1,99 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "PT Espay Debit Indonesia Koe (DANA)"
+  slug: dana
+  paymentMethod: balance-inquiry
+  version: "1.0.0"
+  description: "DANA Widget SNAP Balance Inquiry (POST /v1.0/balance-inquiry.htm, service code 11). Like every DANA SNAP path it ends in .htm. The request is signed asymmetrically (SHA256withRSA, the partner's private key) over METHOD:path:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP, with no access token in the string to sign. It is a B2B2C call: the customer token from widget binding goes in Authorization-Customer and again in additionalInfo.accessToken. X-PARTNER-ID is the DANA client ID; X-DEVICE-ID and CHANNEL-ID are required. X-TIMESTAMP must be +07:00. The docs' sample X-SIGNATURE is a placeholder, so the vectors are synthetic."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added DANA Widget Balance Inquiry preset from the DANA API documentation."
+  source:
+    type: web_documentation
+    title: "DANA API Documentation: Balance Inquiry (DANA Widget)"
+    url: https://dashboard.dana.id/api-docs-v2/api/dana-widget/optional-api/balance-inquiry
+    reference: "SNAP service code 11"
+    contributors:
+      - '@snapd-maintainers'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added DANA Widget Balance Inquiry preset from the DANA API documentation."
+  topology: OUTBOUND_ONLY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+      - X-DEVICE-ID
+      - Authorization-Customer
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundService:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /v1.0/balance-inquiry.htm
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundService_valid_synthetic"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/v1.0/balance-inquiry.htm"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"balanceTypes\":[\"BALANCE\"],\"additionalInfo\":{\"accessToken\":\"synthetic-customer-token\"}}"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    expectedStringToSign: "POST:/v1.0/balance-inquiry.htm:4e2a671df0f68d40061fb0448f15e8ff02eef7dc004463b75e72ecdaee9257bf:2026-12-20T10:00:00+07:00"
+    signature: "mYTncgtSvyZT4S6/Uezsp6Px5o8sKOjMt6RTyl8MuuC1UN8vp64JjSGeABltih53I2X3UunBveQwmfRm27h7nediwnMAo1rc/RP3iQDz4q9WOw72uIY6gX9LhuFBuHKY9KRMX+RjgaamLGi9v26umj5NXhP+ZgKY2Bs9PzoNx63VyEFQc3eir9s7a8qUI6T+zVKT4zgDNID3gPTLsFWYU19AsCxXQDsEF8u1OhCkOUh+H7zGV+pkxaYzZ+5nIIctZ5XXOoCPrbbRHUSdk9SBBwJffJWV/SrHiZ3Zqec0i9+wzCWfBX1SMIJnGzp4GjyWdqBAXtSrd+GAsRjlZ739yA=="
+  - name: "outboundService_tampered_body_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/v1.0/balance-inquiry.htm"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"balanceTypes\":[\"HOLD\"],\"additionalInfo\":{\"accessToken\":\"synthetic-customer-token\"}}"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    signature: "mYTncgtSvyZT4S6/Uezsp6Px5o8sKOjMt6RTyl8MuuC1UN8vp64JjSGeABltih53I2X3UunBveQwmfRm27h7nediwnMAo1rc/RP3iQDz4q9WOw72uIY6gX9LhuFBuHKY9KRMX+RjgaamLGi9v26umj5NXhP+ZgKY2Bs9PzoNx63VyEFQc3eir9s7a8qUI6T+zVKT4zgDNID3gPTLsFWYU19AsCxXQDsEF8u1OhCkOUh+H7zGV+pkxaYzZ+5nIIctZ5XXOoCPrbbRHUSdk9SBBwJffJWV/SrHiZ3Zqec0i9+wzCWfBX1SMIJnGzp4GjyWdqBAXtSrd+GAsRjlZ739yA=="

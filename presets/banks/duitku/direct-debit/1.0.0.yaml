@@ -1,0 +1,144 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "Duitku"
+  slug: duitku
+  paymentMethod: direct-debit
+  version: "1.0.0"
+  description: "Duitku SNAP Direct Debit: account binding, inquiry and unbinding under /merchant/registration/v1.0/, payment-host-to-host, status and refund under /merchant/debit/v1.0/debit/, and Duitku's notification to POST <merchant>/v1.0/debit/notify. Duitku is the PJP; the merchant calls Duitku at https://snapdev.duitku.com (sandbox) or https://snap.duitku.com (production). B2B token POST /auth/v1.0/access-token/b2b signed SHA256withRSA over X-CLIENT-KEY|X-TIMESTAMP. The docs say X-CLIENT-KEY is the client key, while their sample code signs the partner ID; use whatever value is sent in X-CLIENT-KEY. Their axios sample appends a trailing slash to the token URL; send exactly the allowlisted path. Service calls carry a per-product prefix (/merchant/<product>/v1.0/...) and are signed HMAC-SHA512 over METHOD:path:accessToken:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP. Callbacks from Duitku to the merchant are signed SHA256withRSA with Duitku's key over METHOD:path:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP, without an access token; prefix the callback paths with the merchant's own base path. All vectors are synthetic: the docs publish no signature samples."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added Duitku SNAP Direct Debit and account registration preset from the Duitku SNAP API documentation."
+  source:
+    type: web_documentation
+    title: "Duitku SNAP API Documentation"
+    url: https://docs.duitku.com/snap-api/en/
+    reference: "Access Token B2B, Virtual Account, Direct Debit, QRIS and Callback sections"
+    contributors:
+      - '@snapd-maintainers'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added Duitku SNAP Direct Debit and account registration preset from the Duitku SNAP API documentation."
+  topology: MUTUAL_2_WAY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /auth/v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /merchant/registration/v1.0/registration-account-binding
+      - POST /merchant/registration/v1.0/registration-account-inquiry
+      - POST /merchant/registration/v1.0/registration-account-unbinding
+      - POST /merchant/debit/v1.0/debit/payment-host-to-host
+      - POST /merchant/debit/v1.0/debit/status
+      - POST /merchant/debit/v1.0/debit/refund
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+  inboundCallback:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /v1.0/debit/notify
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundService_valid_synthetic"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/merchant/debit/v1.0/debit/payment-host-to-host"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"bankCardToken\":\"synthetic-card-token\",\"amount\":{\"value\":\"150000.00\",\"currency\":\"IDR\"}}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    expectedStringToSign: "POST:/merchant/debit/v1.0/debit/payment-host-to-host:synthetic-access-token-snapd-v1:bf612dc884d077cbeafb38cc8018b946f0b85bbf807dcc2b9565f5a8d87af40e:2026-12-20T10:00:00+07:00"
+    signature: "oRueWy08f5YPIDo7geVujCtiLEQW+tnyKDbMpKy2/PIgMqDXG/wY/Eq/jgJ0JEJ2z01aV/F4GJKcGJvy65nuOQ=="
+  - name: "outboundService_tampered_body_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/merchant/debit/v1.0/debit/payment-host-to-host"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerReferenceNo\":\"SYNTH-20261220-001\",\"bankCardToken\":\"synthetic-card-token\",\"amount\":{\"value\":\"999999.00\",\"currency\":\"IDR\"}}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    signature: "oRueWy08f5YPIDo7geVujCtiLEQW+tnyKDbMpKy2/PIgMqDXG/wY/Eq/jgJ0JEJ2z01aV/F4GJKcGJvy65nuOQ=="
+  - name: "inboundCallback_valid_synthetic"
+    leg: "inboundCallback"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/v1.0/debit/notify"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"originalPartnerReferenceNo\":\"SYNTH-20261220-001\",\"latestTransactionStatus\":\"00\",\"amount\":{\"value\":\"150000.00\",\"currency\":\"IDR\"}}"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    expectedStringToSign: "POST:/v1.0/debit/notify:aab8f99490649d75755873fae202546d5d601107ef9b5608f7bdfbc9ba22264b:2026-12-20T10:00:00+07:00"
+    signature: "E8ixnWkSMpgc40ry6gdmdIPtWrsI+koluXidM6LRWaOYxCTJXcuK5aURmLgb7lLLB8AA+jUCPVKfbCi8G/7EAvfGiIpDqvgOXbgWkYQ/CQmPJUG8VjlwAWsoBdZFrvNJQpT1iEewBH2dX/k460bZGYLN0KQiPRLCSkiyycvz80mSytjYWsgrz+Fu0Z8aNDFc7+Dnj8jB8mRL4+bVVyHFIJN8W25VPkDfwmbyNmnvd0HD+3opugsed6+F07eFxHAx8rg3eFWgbEhRyL/6l3sC4UrGUcSbFH+8DWmUfmpEHWPFcR0wMKggWCGIA4s1XYEaQXTJAPUNiJL0FDA0ym74MA=="
+  - name: "inboundCallback_tampered_body_rejected"
+    leg: "inboundCallback"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/v1.0/debit/notify"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"originalPartnerReferenceNo\":\"SYNTH-20261220-001\",\"latestTransactionStatus\":\"06\",\"amount\":{\"value\":\"150000.00\",\"currency\":\"IDR\"}}"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    signature: "E8ixnWkSMpgc40ry6gdmdIPtWrsI+koluXidM6LRWaOYxCTJXcuK5aURmLgb7lLLB8AA+jUCPVKfbCi8G/7EAvfGiIpDqvgOXbgWkYQ/CQmPJUG8VjlwAWsoBdZFrvNJQpT1iEewBH2dX/k460bZGYLN0KQiPRLCSkiyycvz80mSytjYWsgrz+Fu0Z8aNDFc7+Dnj8jB8mRL4+bVVyHFIJN8W25VPkDfwmbyNmnvd0HD+3opugsed6+F07eFxHAx8rg3eFWgbEhRyL/6l3sC4UrGUcSbFH+8DWmUfmpEHWPFcR0wMKggWCGIA4s1XYEaQXTJAPUNiJL0FDA0ym74MA=="

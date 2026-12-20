@@ -1,0 +1,143 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "Duitku"
+  slug: duitku
+  paymentMethod: virtual-account
+  version: "1.0.0"
+  description: "Duitku SNAP Virtual Account: create, update, inquiry, delete and status under /merchant/va/v1.0/transfer-va/, with Duitku's payment callback to POST <merchant>/v1.0/transfer-va/payment. Duitku is the PJP; the merchant calls Duitku at https://snapdev.duitku.com (sandbox) or https://snap.duitku.com (production). B2B token POST /auth/v1.0/access-token/b2b signed SHA256withRSA over X-CLIENT-KEY|X-TIMESTAMP. The docs say X-CLIENT-KEY is the client key, while their sample code signs the partner ID; use whatever value is sent in X-CLIENT-KEY. Their axios sample appends a trailing slash to the token URL; send exactly the allowlisted path. Service calls carry a per-product prefix (/merchant/<product>/v1.0/...) and are signed HMAC-SHA512 over METHOD:path:accessToken:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP. Callbacks from Duitku to the merchant are signed SHA256withRSA with Duitku's key over METHOD:path:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP, without an access token; prefix the callback paths with the merchant's own base path. All vectors are synthetic: the docs publish no signature samples."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added Duitku SNAP Virtual Account preset from the Duitku SNAP API documentation."
+  source:
+    type: web_documentation
+    title: "Duitku SNAP API Documentation"
+    url: https://docs.duitku.com/snap-api/en/
+    reference: "Access Token B2B, Virtual Account, Direct Debit, QRIS and Callback sections"
+    contributors:
+      - '@snapd-maintainers'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added Duitku SNAP Virtual Account preset from the Duitku SNAP API documentation."
+  topology: MUTUAL_2_WAY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundB2BToken:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /auth/v1.0/access-token/b2b
+    stringToSign:
+      delimiter: '|'
+      segments:
+        - CLIENT_KEY
+        - TIMESTAMP
+  outboundService:
+    algorithm: HMAC_SHA512
+    paths:
+      - POST /merchant/va/v1.0/transfer-va/create-va
+      - POST /merchant/va/v1.0/transfer-va/update-va
+      - POST /merchant/va/v1.0/transfer-va/inquiry-va
+      - POST /merchant/va/v1.0/transfer-va/delete-va
+      - POST /merchant/va/v1.0/transfer-va/status
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - ACCESS_TOKEN
+        - BODY_DIGEST
+        - TIMESTAMP
+  inboundCallback:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /v1.0/transfer-va/payment
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundService_valid_synthetic"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/merchant/va/v1.0/transfer-va/create-va"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerServiceId\":\"   12345\",\"customerNo\":\"000000000001\",\"virtualAccountNo\":\"   12345000000000001\",\"virtualAccountName\":\"Synthetic Customer\",\"trxId\":\"SYNTH-20261220-001\",\"totalAmount\":{\"value\":\"150000.00\",\"currency\":\"IDR\"}}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    expectedStringToSign: "POST:/merchant/va/v1.0/transfer-va/create-va:synthetic-access-token-snapd-v1:a0a71e906e82a6289c284ebb9ec7fa86a0e70874835a5792d4b4425ac0dd9d88:2026-12-20T10:00:00+07:00"
+    signature: "PlQ8n7+aWkAaNfz6zfU30z+vNwjRlYuGBTBsqcKf1Yo9ATft+zqAPrMYBGtJMszqIWvu/GkJDymMDEXSu+N51w=="
+  - name: "outboundService_tampered_body_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/merchant/va/v1.0/transfer-va/create-va"
+    accessToken: "synthetic-access-token-snapd-v1"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerServiceId\":\"   12345\",\"customerNo\":\"000000000001\",\"virtualAccountNo\":\"   12345000000000001\",\"virtualAccountName\":\"Synthetic Customer\",\"trxId\":\"SYNTH-20261220-001\",\"totalAmount\":{\"value\":\"999999.00\",\"currency\":\"IDR\"}}"
+    clientSecret: "00000000-1111-2222-3333-444444444444"
+    signature: "PlQ8n7+aWkAaNfz6zfU30z+vNwjRlYuGBTBsqcKf1Yo9ATft+zqAPrMYBGtJMszqIWvu/GkJDymMDEXSu+N51w=="
+  - name: "inboundCallback_valid_synthetic"
+    leg: "inboundCallback"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/v1.0/transfer-va/payment"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerServiceId\":\"   12345\",\"customerNo\":\"000000000001\",\"virtualAccountNo\":\"   12345000000000001\",\"paymentRequestId\":\"SYNTH-20261220-001\",\"paidAmount\":{\"value\":\"150000.00\",\"currency\":\"IDR\"}}"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    expectedStringToSign: "POST:/v1.0/transfer-va/payment:5773eebe5831ecefd0f5615d26e149cf13f860712b26622a1846014a218ad254:2026-12-20T10:00:00+07:00"
+    signature: "H/hNaHtFTIA4JsCuR/jvw62ThHSuZgBg8zICLbp5SzZneGrTVQdMqWSODykwB8P3Ls+TGDqA1s5WiATe78yF5LvqiQpYGUjZ8sWhEd/KzV+1on9T20Hbm5qcXy4JK1j1bcmU+OufIcW9R5MjW78km6yW4qzMyK1t1+uYIj03WlcqrWIOW8QdsvEc1R7SFr9GTgMTzOSHYvcRBqCdn8H8WV/PDQ2fYO+yZEtTrDHz8sMYJINHcHW6wrwFzO2+eOXkHmz3BaWCDwTJGAoSmGdn5pmY/bkqfhytsvi+3SuOBmaY7p3eYciFTcRXDwN973pAN1P//3r8x7flluuUjLpGaA=="
+  - name: "inboundCallback_tampered_body_rejected"
+    leg: "inboundCallback"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/v1.0/transfer-va/payment"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerServiceId\":\"   12345\",\"customerNo\":\"000000000001\",\"virtualAccountNo\":\"   12345000000000001\",\"paymentRequestId\":\"SYNTH-20261220-001\",\"paidAmount\":{\"value\":\"999999.00\",\"currency\":\"IDR\"}}"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    signature: "H/hNaHtFTIA4JsCuR/jvw62ThHSuZgBg8zICLbp5SzZneGrTVQdMqWSODykwB8P3Ls+TGDqA1s5WiATe78yF5LvqiQpYGUjZ8sWhEd/KzV+1on9T20Hbm5qcXy4JK1j1bcmU+OufIcW9R5MjW78km6yW4qzMyK1t1+uYIj03WlcqrWIOW8QdsvEc1R7SFr9GTgMTzOSHYvcRBqCdn8H8WV/PDQ2fYO+yZEtTrDHz8sMYJINHcHW6wrwFzO2+eOXkHmz3BaWCDwTJGAoSmGdn5pmY/bkqfhytsvi+3SuOBmaY7p3eYciFTcRXDwN973pAN1P//3r8x7flluuUjLpGaA=="

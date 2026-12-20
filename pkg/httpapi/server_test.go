@@ -241,22 +241,22 @@ func TestHTTPAPIAdminPresetsConnectionsAndSDK(t *testing.T) {
 		"inboundCallbackSecret":"11111111-2222-3333-4444-555555555555",
 		"generateOutboundRsa":true
 	}`)
-	code, _, _ = doHTTP(t, http.MethodPut, srv.URL+"/v1/connections/nobu-qris/env/sandbox", adminTok, "application/json", cfgEnvJSON)
+	code, _, _ = doHTTP(t, http.MethodPut, srv.URL+"/v1/credentials/nobu-qris/env/sandbox", adminTok, "application/json", cfgEnvJSON)
 	if code != http.StatusOK {
 		t.Fatalf("PUT configure sandbox expected 200, got %d", code)
 	}
 
-	code, _, _ = doHTTP(t, http.MethodGet, srv.URL+"/v1/connections/nobu-qris/env/sandbox/public-key", adminTok, "", nil)
+	code, _, _ = doHTTP(t, http.MethodGet, srv.URL+"/v1/credentials/nobu-qris/env/sandbox/public-key", adminTok, "", nil)
 	if code != http.StatusOK {
 		t.Fatalf("GET public-key json expected 200, got %d", code)
 	}
-	code, zipBody, zipHdr := doHTTP(t, http.MethodGet, srv.URL+"/v1/connections/nobu-qris/env/sandbox/public-key?format=zip", adminTok, "", nil)
+	code, zipBody, zipHdr := doHTTP(t, http.MethodGet, srv.URL+"/v1/credentials/nobu-qris/env/sandbox/public-key?format=zip", adminTok, "", nil)
 	if code != http.StatusOK || zipHdr.Get("Content-Type") != "application/zip" || len(zipBody) == 0 {
 		t.Fatalf("GET public-key zip failed: code=%d", code)
 	}
 
-	rotJSON := []byte(`{"keyRole":"outbound_hmac","newSecret":"22222222-3333-4444-5555-666666666666"}`)
-	code, _, _ = doHTTP(t, http.MethodPost, srv.URL+"/v1/connections/nobu-qris/env/sandbox/rotate", adminTok, "application/json", rotJSON)
+	rotJSON := []byte(`{"outboundClientSecret":"22222222-3333-4444-5555-666666666666"}`)
+	code, _, _ = doHTTP(t, http.MethodPost, srv.URL+"/v1/credentials/nobu-qris/env/sandbox/rotate", adminTok, "application/json", rotJSON)
 	if code != http.StatusOK {
 		t.Fatalf("POST rotate expected 200, got %d", code)
 	}
@@ -381,10 +381,10 @@ func TestHTTPAPIErrorMappingsAndEdgePayloads(t *testing.T) {
 		{http.MethodPut, "/v1/presets/bca/qris-mpm/1.0.0", "application/json", []byte(`{}`)},
 		{http.MethodPost, "/v1/connections", "application/json", badJSON},
 		{http.MethodPost, "/v1/connections", "application/json", []byte(`{}`)},
-		{http.MethodPut, "/v1/connections/missing/env/badenv", "application/json", badJSON},
-		{http.MethodPut, "/v1/connections/missing/env/badenv", "application/json", []byte(`{}`)},
-		{http.MethodPost, "/v1/connections/missing/env/badenv/rotate", "application/json", badJSON},
-		{http.MethodPost, "/v1/connections/missing/env/badenv/rotate", "application/json", []byte(`{}`)},
+		{http.MethodPut, "/v1/credentials/missing/env/badenv", "application/json", badJSON},
+		{http.MethodPut, "/v1/credentials/missing/env/badenv", "application/json", []byte(`{}`)},
+		{http.MethodPost, "/v1/credentials/missing/env/badenv/rotate", "application/json", badJSON},
+		{http.MethodPost, "/v1/credentials/missing/env/badenv/rotate", "application/json", []byte(`{}`)},
 		{http.MethodPost, "/v1/app-keys", "application/json", badJSON},
 		{http.MethodPost, "/v1/app-keys", "application/json", []byte(`{}`)},
 	}
@@ -424,7 +424,8 @@ func TestHTTPAPIErrorMappingsAndEdgePayloads(t *testing.T) {
 		path   string
 	}{
 		{http.MethodGet, "/v1/presets/missing/qris/1.0/export"},
-		{http.MethodGet, "/v1/connections/missing/env/sandbox/public-key"},
+		{http.MethodGet, "/v1/credentials/missing/env/sandbox/public-key"},
+		{http.MethodGet, "/v1/credentials/missing"},
 		{http.MethodPost, "/v1/connections/missing/pause"},
 		{http.MethodPost, "/v1/connections/missing/resume"},
 		{http.MethodDelete, "/v1/app-keys/00000000-0000-0000-0000-000000000000"},
@@ -601,7 +602,7 @@ func TestMultiTenantIsolationAndRuntimeHook(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("CreateConnection failed: %v", err)
 		}
-		if _, err := eng.ConfigureEnvironment(item.ctx, "nobu-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
+		if _, err := eng.ConfigureCredentialEnvironment(item.ctx, "nobu-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
 			OutboundBaseURL:      item.baseURL,
 			OutboundClientKey:    "ck-1",
 			OutboundPartnerID:    "pid-1",
@@ -677,8 +678,8 @@ func TestMultiTenantIsolationAndRuntimeHook(t *testing.T) {
 // Outputs: Fails on a contract or confidentiality regression.
 func TestCredentialExchange(t *testing.T) {
 	const admin = "admin-test"
-	const path = "/v1/connections/nobu-qris/env/sandbox"
-	const generate = "/credentials/generate"
+	const path = "/v1/credentials/nobu-qris/env/sandbox"
+	const generate = "/generate"
 	const all = `{"generateClientKey":true,"generateClientSecret":true,"generateOutboundRsa":true}`
 	unprotected := newTestHTTPServer(t, "")
 	if code, _, _ := doHTTP(t, "POST", unprotected.URL+path+generate, "", "application/json", []byte(all)); code != 401 {
@@ -715,12 +716,12 @@ func TestCredentialExchange(t *testing.T) {
 	if code, _, _ := doHTTP(t, "PUT", url, admin, "application/json", []byte(`{"outboundBaseUrl":"https://bank.example","outboundClientKey":"bank-id"}`)); code != 200 {
 		t.Fatal(code)
 	}
-	for _, target := range []string{url + "/credentials", url + "/public-key", srv.URL + "/v1/connections", srv.URL + "/v1/activity-logs"} {
+	for _, target := range []string{url + "/handoff", url + "/public-key", srv.URL + "/v1/connections", srv.URL + "/v1/activity-logs"} {
 		code, data, _ := doHTTP(t, "GET", target, admin, "", nil)
 		if code != 200 || bytes.Contains(data, []byte(result.Secret)) || bytes.Contains(data, []byte("inboundClientSecret")) {
 			t.Fatalf("unsafe metadata: %s %d", target, code)
 		}
-		if target == url+"/credentials" && !bytes.Contains(data, []byte(result.Client)) {
+		if target == url+"/handoff" && !bytes.Contains(data, []byte(result.Client)) {
 			t.Fatal("client key lost")
 		}
 	}
@@ -751,7 +752,7 @@ func TestCredentialCLIIntegration(t *testing.T) {
 	if code, _, _ := doHTTP(t, "POST", srv.URL+"/v1/connections", token, "application/json", []byte(`{"alias":"demo","bankSlug":"nobu","paymentMethod":"qris-mpm","presetVersion":"1.4.5"}`)); code != 201 {
 		t.Fatal(code)
 	}
-	url := srv.URL + "/v1/connections/demo/env/sandbox/credentials"
+	url := srv.URL + "/v1/credentials/demo/env/sandbox/handoff"
 	if code, _, _ := doHTTP(t, "GET", url, token, "", nil); code != 404 {
 		t.Fatal(code)
 	}
@@ -769,7 +770,7 @@ func TestCredentialCLIIntegration(t *testing.T) {
 		t.Fatal("expected Bearer authentication")
 	}
 	var out, diag bytes.Buffer
-	args := []string{"credentials", "generate", "--alias", "demo", "--env", "sandbox"}
+	args := []string{"credentials", "generate", "--credential", "demo", "--env", "sandbox"}
 	var result engine.IssuedCredentials
 	if cli.Run(args, &out, &diag) != 0 || diag.Len() != 0 || json.Unmarshal(out.Bytes(), &result) != nil || result.InboundClientSecret == "" || result.PublicKeyPEM == "" || result.InboundClientKey == "" {
 		t.Fatal("CLI issuance failed")

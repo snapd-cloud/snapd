@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"cmp"
 	"crypto/subtle"
 	"encoding/json/v2"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/snapd-cloud/snapd/pkg/engine"
 	"github.com/snapd-cloud/snapd/pkg/preset"
@@ -90,16 +92,29 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/presets", s.requireAdmin(s.handleContributePreset))
 	s.mux.HandleFunc("PUT /v1/presets/{slug}/{paymentMethod}/{version}", s.requireAdmin(s.handleEditPreset))
 
-	// Headless Admin Connection, Key Lifecycle & Activity Log API
+	// Headless Admin Connection API (one connection = bank + payment method + preset version)
 	s.mux.HandleFunc("GET /v1/connections", s.requireAdmin(s.handleListConnections))
 	s.mux.HandleFunc("POST /v1/connections", s.requireAdmin(s.handleCreateConnection))
-	s.mux.HandleFunc("PUT /v1/connections/{alias}/env/{environment}", s.requireAdmin(s.handleConfigureEnvironment))
-	s.mux.HandleFunc("POST /v1/connections/{alias}/env/{environment}/credentials/generate", s.requireAdmin(s.handleCredentials))
-	s.mux.HandleFunc("GET /v1/connections/{alias}/env/{environment}/credentials", s.requireAdmin(s.handleCredentials))
-	s.mux.HandleFunc("GET /v1/connections/{alias}/env/{environment}/public-key", s.requireAdmin(s.handleExportPublicKey))
-	s.mux.HandleFunc("POST /v1/connections/{alias}/env/{environment}/rotate", s.requireAdmin(s.handleRotateCredential))
 	s.mux.HandleFunc("POST /v1/connections/{alias}/pause", s.requireAdmin(s.handlePauseConnection))
 	s.mux.HandleFunc("POST /v1/connections/{alias}/resume", s.requireAdmin(s.handleResumeConnection))
+	s.mux.HandleFunc("POST /v1/connections/{alias}/env/{environment}/activate", s.requireAdmin(s.handleConnectionEnvActive(true)))
+	s.mux.HandleFunc("POST /v1/connections/{alias}/env/{environment}/deactivate", s.requireAdmin(s.handleConnectionEnvActive(false)))
+	s.mux.HandleFunc("PUT /v1/connections/{alias}/env/{environment}/base-url", s.requireAdmin(s.handleConnectionBaseURL))
+
+	// Headless Admin Bank Credential API (shared 4-leg keys, versioned rotation and grace windows)
+	s.mux.HandleFunc("GET /v1/credentials", s.requireAdmin(s.handleListCredentials))
+	s.mux.HandleFunc("POST /v1/credentials", s.requireAdmin(s.handleCreateCredential))
+	s.mux.HandleFunc("GET /v1/credentials/{name}", s.requireAdmin(s.handleGetCredential))
+	s.mux.HandleFunc("PUT /v1/credentials/{name}/env/{environment}", s.requireAdmin(s.handleConfigureEnvironment))
+	s.mux.HandleFunc("PUT /v1/credentials/{name}/env/{environment}/grace-policy", s.requireAdmin(s.handleGracePolicy))
+	s.mux.HandleFunc("POST /v1/credentials/{name}/env/{environment}/generate", s.requireAdmin(s.handleCredentials))
+	s.mux.HandleFunc("GET /v1/credentials/{name}/env/{environment}/handoff", s.requireAdmin(s.handleCredentials))
+	s.mux.HandleFunc("GET /v1/credentials/{name}/env/{environment}/public-key", s.requireAdmin(s.handleExportPublicKey))
+	s.mux.HandleFunc("POST /v1/credentials/{name}/env/{environment}/rotate", s.requireAdmin(s.handleRotateCredential))
+	s.mux.HandleFunc("GET /v1/credentials/{name}/env/{environment}/versions", s.requireAdmin(s.handleListVersions))
+	s.mux.HandleFunc("GET /v1/credentials/{name}/env/{environment}/usage", s.requireAdmin(s.handleCredentialUsage))
+	s.mux.HandleFunc("POST /v1/credentials/{name}/env/{environment}/versions/{version}/retire", s.requireAdmin(s.handleRetireVersion))
+	s.mux.HandleFunc("POST /v1/credentials/{name}/env/{environment}/versions/{version}/extend", s.requireAdmin(s.handleExtendVersion))
 
 	s.mux.HandleFunc("GET /v1/app-keys", s.requireAdmin(s.handleListAppKeys))
 	s.mux.HandleFunc("POST /v1/app-keys", s.requireAdmin(s.handleIssueAppKey))
@@ -360,9 +375,9 @@ func (s *Server) handleCreateConnection(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusCreated, rec)
 }
 
-// handleConfigureEnvironment handles `PUT /v1/connections/{alias}/env/{environment}`.
+// handleConfigureEnvironment handles `PUT /v1/credentials/{name}/env/{environment}`.
 //
-// Purpose: Provisions write-only Sandbox or Production credentials sealed inside KMS envelopes.
+// Purpose: Provisions or edits write-only Sandbox or Production credentials sealed inside KMS envelopes.
 // Inputs: w (http.ResponseWriter), r (*http.Request).
 // Outputs: HTTP 200 ConfigureEnvironmentResult JSON, or error.
 func (s *Server) handleConfigureEnvironment(w http.ResponseWriter, r *http.Request) {
@@ -371,7 +386,8 @@ func (s *Server) handleConfigureEnvironment(w http.ResponseWriter, r *http.Reque
 		writeError(w, err)
 		return
 	}
-	res, err := s.engine.ConfigureEnvironment(r.Context(), r.PathValue("alias"), r.PathValue("environment"), req)
+	req.Actor = actorOf(r, req.Actor)
+	res, err := s.engine.ConfigureCredentialEnvironment(r.Context(), r.PathValue("name"), r.PathValue("environment"), req)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -379,13 +395,13 @@ func (s *Server) handleConfigureEnvironment(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, res)
 }
 
-// handleExportPublicKey handles `GET /v1/connections/{alias}/env/{environment}/public-key`.
+// handleExportPublicKey handles `GET /v1/credentials/{name}/env/{environment}/public-key`.
 //
 // Purpose: Downloads our active outbound RSA public key as `.pem` or custodian `.zip` (`?format=zip`).
 // Inputs: w (http.ResponseWriter), r (*http.Request).
 // Outputs: HTTP 200 PEM/JSON or `application/zip`, or HTTP 404 / 409.
 func (s *Server) handleExportPublicKey(w http.ResponseWriter, r *http.Request) {
-	pemStr, fp, zipBytes, err := s.engine.ExportPublicKeyBundle(r.Context(), r.PathValue("alias"), r.PathValue("environment"))
+	pemStr, fp, zipBytes, err := s.engine.ExportCredentialPublicKey(r.Context(), r.PathValue("name"), r.PathValue("environment"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -403,23 +419,230 @@ func (s *Server) handleExportPublicKey(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleRotateCredential handles `POST /v1/connections/{alias}/env/{environment}/rotate`.
+// handleRotateCredential handles `POST /v1/credentials/{name}/env/{environment}/rotate`.
 //
-// Purpose: Performs 1-click key rotation placing the prior active key into `VERIFY_ONLY` for the 24h grace period.
+// Purpose: Rotates any set of components into one new version; the previous version stays VERIFY_ONLY for the grace window.
 // Inputs: w (http.ResponseWriter), r (*http.Request).
-// Outputs: HTTP 200 KeyVersionRecord JSON, or error.
+// Outputs: HTTP 200 RotateBankCredentialResult JSON (generated secrets shown once), or error.
 func (s *Server) handleRotateCredential(w http.ResponseWriter, r *http.Request) {
-	var req engine.RotateCredentialRequest
+	w.Header().Set("Cache-Control", "no-store")
+	var req engine.RotateBankCredentialRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
-	kv, err := s.engine.RotateCredential(r.Context(), r.PathValue("alias"), r.PathValue("environment"), req)
+	req.Actor = actorOf(r, req.Actor)
+	res, err := s.engine.RotateBankCredential(r.Context(), r.PathValue("name"), r.PathValue("environment"), req)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, kv)
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handleListCredentials handles `GET /v1/credentials`.
+//
+// Purpose: Lists bank credentials with the connections that share them and their environment state.
+// Inputs: w, r.
+// Outputs: HTTP 200 JSON object with credentials.
+func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request) {
+	list, err := s.engine.ListBankCredentials(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"credentials": list})
+}
+
+// handleCreateCredential handles `POST /v1/credentials`.
+//
+// Purpose: Registers a bank credential that several connections can share.
+// Inputs: w, r (CreateBankCredentialRequest JSON).
+// Outputs: HTTP 201 credential JSON, or HTTP 400 / 404 / 409.
+func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) {
+	var req engine.CreateBankCredentialRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	rec, err := s.engine.CreateBankCredential(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, rec)
+}
+
+// handleGetCredential handles `GET /v1/credentials/{name}`.
+//
+// Purpose: Returns one credential, its connections, ACTIVE versions, open transitions and effective grace windows.
+// Inputs: w, r.
+// Outputs: HTTP 200 BankCredentialDetail JSON, or HTTP 404.
+func (s *Server) handleGetCredential(w http.ResponseWriter, r *http.Request) {
+	d, err := s.engine.GetBankCredential(r.Context(), r.PathValue("name"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, d)
+}
+
+// GracePolicyHTTPRequest sets one environment's grace override; null or absent graceHours follows the default.
+type GracePolicyHTTPRequest struct {
+	GraceHours *int   `json:"graceHours"`
+	Actor      string `json:"actor,omitempty"`
+}
+
+// handleGracePolicy handles `PUT /v1/credentials/{name}/env/{environment}/grace-policy`.
+//
+// Purpose: Per-integration override of the default rotation grace window.
+// Inputs: w, r (GracePolicyHTTPRequest JSON).
+// Outputs: HTTP 200 updated credential JSON, or error.
+func (s *Server) handleGracePolicy(w http.ResponseWriter, r *http.Request) {
+	var req GracePolicyHTTPRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	rec, err := s.engine.SetCredentialGracePolicy(r.Context(), r.PathValue("name"), r.PathValue("environment"), req.GraceHours, actorOf(r, req.Actor))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+// handleListVersions handles `GET /v1/credentials/{name}/env/{environment}/versions`.
+//
+// Purpose: Returns the version history of a credential environment, newest first.
+// Inputs: w, r.
+// Outputs: HTTP 200 JSON object with versions.
+func (s *Server) handleListVersions(w http.ResponseWriter, r *http.Request) {
+	list, err := s.engine.ListCredentialVersions(r.Context(), r.PathValue("name"), r.PathValue("environment"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"versions": list})
+}
+
+// handleCredentialUsage handles `GET /v1/credentials/{name}/env/{environment}/usage?windowHours=6`.
+//
+// Purpose: Counts runtime calls per live version so an operator can see whether the old one is still used.
+// Inputs: w, r (optional windowHours query, 1..720).
+// Outputs: HTTP 200 CredentialUsageReport JSON, or error.
+func (s *Server) handleCredentialUsage(w http.ResponseWriter, r *http.Request) {
+	hours := 6
+	if raw := r.URL.Query().Get("windowHours"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 720 {
+			writeError(w, engine.ErrInvalidRequest)
+			return
+		}
+		hours = n
+	}
+	rep, err := s.engine.CredentialUsage(r.Context(), r.PathValue("name"), r.PathValue("environment"), time.Duration(hours)*time.Hour)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+// handleRetireVersion handles `POST /v1/credentials/{name}/env/{environment}/versions/{version}/retire`.
+//
+// Purpose: Ends a VERIFY_ONLY grace window now; old material is rejected immediately.
+// Inputs: w, r (RetireVersionRequest JSON with a reason).
+// Outputs: HTTP 200 retired version JSON, or HTTP 400 / 404 / 409.
+func (s *Server) handleRetireVersion(w http.ResponseWriter, r *http.Request) {
+	version, err := strconv.Atoi(r.PathValue("version"))
+	if err != nil {
+		writeError(w, engine.ErrInvalidRequest)
+		return
+	}
+	var req engine.RetireVersionRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	req.Actor = actorOf(r, req.Actor)
+	v, err := s.engine.RetireCredentialVersion(r.Context(), r.PathValue("name"), r.PathValue("environment"), version, req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+// handleExtendVersion handles `POST /v1/credentials/{name}/env/{environment}/versions/{version}/extend`.
+//
+// Purpose: Moves a VERIFY_ONLY grace deadline later, at most 30 days after the rotation.
+// Inputs: w, r (ExtendVersionRequest JSON).
+// Outputs: HTTP 200 updated version JSON, or HTTP 400 / 404 / 409.
+func (s *Server) handleExtendVersion(w http.ResponseWriter, r *http.Request) {
+	version, err := strconv.Atoi(r.PathValue("version"))
+	if err != nil {
+		writeError(w, engine.ErrInvalidRequest)
+		return
+	}
+	var req engine.ExtendVersionRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	req.Actor = actorOf(r, req.Actor)
+	v, err := s.engine.ExtendCredentialVersion(r.Context(), r.PathValue("name"), r.PathValue("environment"), version, req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+// handleConnectionEnvActive builds the handler for `POST /v1/connections/{alias}/env/{environment}/activate|deactivate`.
+//
+// Purpose: Production is turned on per service once the bank approves it; Sandbox can also be switched off.
+// Inputs: active (true for activate).
+// Outputs: http.HandlerFunc returning the updated connection.
+func (s *Server) handleConnectionEnvActive(active bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		conn, err := s.engine.SetConnectionEnvironmentActive(r.Context(), r.PathValue("alias"), r.PathValue("environment"), active, r.Header.Get("X-Actor"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, conn)
+	}
+}
+
+// handleConnectionBaseURL handles `PUT /v1/connections/{alias}/env/{environment}/base-url`.
+//
+// Purpose: Overrides (or clears, with "") the partner base URL one connection uses.
+// Inputs: w, r (JSON {"baseUrl": "..."}).
+// Outputs: HTTP 200 updated connection, or error.
+func (s *Server) handleConnectionBaseURL(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		BaseURL string `json:"baseUrl"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	conn, err := s.engine.SetConnectionBaseURL(r.Context(), r.PathValue("alias"), r.PathValue("environment"), req.BaseURL)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, conn)
+}
+
+// actorOf picks the audit actor from the request body or the X-Actor header.
+//
+// Purpose: Attributes admin changes in the audit log.
+// Inputs: r, bodyActor.
+// Outputs: Trimmed actor, possibly empty.
+func actorOf(r *http.Request, bodyActor string) string {
+	return strings.TrimSpace(cmp.Or(bodyActor, r.Header.Get("X-Actor")))
 }
 
 // handlePauseConnection handles `POST /v1/connections/{alias}/pause`.
@@ -607,7 +830,7 @@ func writeError(w http.ResponseWriter, err error) {
 // handleCredentials serves first issuance and public metadata.
 //
 // Purpose: Require configured admin authentication and prevent response caching.
-// Inputs: Authenticated request with alias and environment, plus POST generation options.
+// Inputs: Authenticated request with credential name and environment, plus POST generation options.
 // Outputs: HTTP 201 once, public HTTP 200 metadata or a sanitized error.
 func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -615,9 +838,9 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 		writeError(w, engine.ErrUnauthenticated)
 		return
 	}
-	alias, env := r.PathValue("alias"), r.PathValue("environment")
+	name, env := r.PathValue("name"), r.PathValue("environment")
 	if r.Method != http.MethodPost {
-		meta, err := s.engine.CredentialMetadata(r.Context(), alias, env)
+		meta, err := s.engine.CredentialMetadata(r.Context(), name, env)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -631,7 +854,7 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 		writeError(w, engine.ErrInvalidRequest)
 		return
 	}
-	result, err := s.engine.GenerateCredentials(r.Context(), alias, env, req)
+	result, err := s.engine.GenerateCredentials(r.Context(), name, env, req)
 	if err != nil {
 		writeError(w, err)
 		return

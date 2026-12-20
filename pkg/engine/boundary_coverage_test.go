@@ -116,18 +116,18 @@ func TestEngineDependencyFailures(t *testing.T) {
 	rsa := engine.GenerateCredentialsRequest{GenerateOutboundRSA: true}
 	_, err = e.CheckCredentialIssuance(ctx, alias, env, engine.GenerateCredentialsRequest{RSABits: 512})
 	fail(err)
-	for _, table := range []string{"partner_endpoints", "key_versions"} {
+	for _, table := range []string{"credential_versions", "key_versions"} {
 		func() {
 			exec("ALTER TABLE " + table + " RENAME TO unavailable")
 			defer exec("ALTER TABLE unavailable RENAME TO " + table)
 			if _, err := e.CredentialMetadata(ctx, alias, env); err == nil {
 				t.Fatal("missing table")
 			}
-			if table == "key_versions" {
+			if table == "credential_versions" {
 				if _, err := e.CheckCredentialIssuance(ctx, alias, env, rsa); err == nil {
 					t.Fatal("missing keys")
 				}
-				_, _, _, err = e.ExportPublicKeyBundle(ctx, alias, env)
+				_, _, _, err = e.ExportCredentialPublicKey(ctx, alias, env)
 				fail(err)
 			}
 		}()
@@ -135,7 +135,7 @@ func TestEngineDependencyFailures(t *testing.T) {
 	exec("UPDATE connections SET profile_yaml_snapshot='['")
 	_, err = e.GenerateCredentials(ctx, alias, env, secret)
 	fail(err)
-	_, err = e.RotateCredential(ctx, alias, env, engine.RotateCredentialRequest{KeyRole: store.KeyRoleOutboundHMAC, NewSecret: "test"})
+	_, err = e.RotateBankCredential(ctx, alias, env, engine.RotateBankCredentialRequest{OutboundClientSecret: "test"})
 	fail(err)
 	exec("UPDATE connections SET profile_yaml_snapshot='wireRules: {secretPolicy: {allowedByteLengths: [7]}}'")
 	_, err = e.GenerateCredentials(ctx, alias, env, secret)
@@ -156,7 +156,7 @@ func TestEngineDependencyFailures(t *testing.T) {
 		t.Fatalf("issuance race: %v", err)
 	}
 	cfg := engine.ConfigureEnvironmentRequest{OutboundBaseURL: "https://example.test", OutboundClientKey: "bad\x00"}
-	configure := func() error { _, err := e.ConfigureEnvironment(ctx, alias, env, cfg); return err }
+	configure := func() error { _, err := e.ConfigureCredentialEnvironment(ctx, alias, env, cfg); return err }
 	fail(configure())
 	cfg.OutboundClientKey = "out"
 	cfg.GenerateOutboundRSA = true
@@ -213,7 +213,7 @@ func TestEngineDependencyFailures(t *testing.T) {
 	fail(err)
 	exec("UPDATE key_versions SET public_pem='broken' WHERE key_role IN ('outbound_rsa','inbound_bank_rsa_pub')")
 	fail(verify(fresh(e.Vault(), root), false))
-	_, _, _, err = e.ExportPublicKeyBundle(ctx, alias, env)
+	_, _, _, err = e.ExportCredentialPublicKey(ctx, alias, env)
 	fail(err)
 	req.Path = "/v1.0/qr/qr-mpm-notify/"
 	req.Body = "{}"
@@ -233,9 +233,9 @@ func TestEngineDependencyFailures(t *testing.T) {
 	fail(err)
 	fail(edit(patch))
 	fail(configure())
-	_, err = e.RotateCredential(ctx, alias, env, engine.RotateCredentialRequest{})
+	_, err = e.RotateBankCredential(ctx, alias, env, engine.RotateBankCredentialRequest{})
 	fail(err)
-	_, _, _, err = e.ExportPublicKeyBundle(ctx, alias, env)
+	_, _, _, err = e.ExportCredentialPublicKey(ctx, alias, env)
 	fail(err)
 	fail(e.SetConnectionPaused(ctx, alias, true, "admin"))
 	_, err = e.IssueAppAPIKey(ctx, issue)

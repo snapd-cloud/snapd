@@ -62,7 +62,7 @@ func TestOutboundFailureBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := engine.ConfigureEnvironmentRequest{OutboundBaseURL: "https://sandbox.example.com", OutboundClientKey: "example"}
-	if _, err = e.ConfigureEnvironment(ctx, alias, store.EnvSandbox, config); err != nil {
+	if _, err = e.ConfigureCredentialEnvironment(ctx, alias, store.EnvSandbox, config); err != nil {
 		t.Fatal(err)
 	}
 	token := engine.SignOutboundRequest{Connection: alias, Path: "/v2.0/access-token/b2b/"}
@@ -72,14 +72,14 @@ func TestOutboundFailureBoundaries(t *testing.T) {
 	}
 	config.GenerateOutboundRSA = true
 	config.OutboundClientSecret = strings.Repeat("x", 36)
-	if _, err = e.ConfigureEnvironment(ctx, alias, store.EnvSandbox, config); err != nil {
+	if _, err = e.ConfigureCredentialEnvironment(ctx, alias, store.EnvSandbox, config); err != nil {
 		t.Fatal(err)
 	}
 	original, err := st.GetConnectionByAlias(ctx, alias)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, fault := range []string{"policy", "app_api_keys", "connections", "partner_endpoints", "environment", "absent", "snapshot"} {
+	for _, fault := range []string{"policy", "app_api_keys", "connections", "credential_versions", "environment", "absent", "snapshot"} {
 		t.Run(fault, func(t *testing.T) {
 			vault, err := provider.NewLocalVaultFromEnv("local-vault", "kek-engine-test", strings.Repeat("55", 32))
 			if err != nil {
@@ -103,8 +103,8 @@ func TestOutboundFailureBoundaries(t *testing.T) {
 				_, err = st.Pool().Exec(ctx, "UPDATE connections SET profile_yaml_snapshot='[' WHERE id=$1", conn.ID)
 				want = preset.ErrInvalidPreset
 			case "absent":
-				_, err = st.Pool().Exec(ctx, "UPDATE partner_endpoints SET environment='production' WHERE connection_id=$1", conn.ID)
-				undo = "UPDATE partner_endpoints SET environment='sandbox'"
+				_, err = st.Pool().Exec(ctx, "UPDATE credential_versions SET environment='production' WHERE credential_id=$1", conn.CredentialID)
+				undo = "UPDATE credential_versions SET environment='sandbox'"
 				want = engine.ErrKeyNotActive
 			default:
 				_, err = st.Pool().Exec(ctx, "ALTER TABLE "+fault+" RENAME TO unavailable")

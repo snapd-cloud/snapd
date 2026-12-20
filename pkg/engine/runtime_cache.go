@@ -28,13 +28,8 @@ type cachedConnBundle struct {
 	expiresAt time.Time
 }
 
-type cachedEndpointEntry struct {
-	ep        store.PartnerEndpointRecord
-	expiresAt time.Time
-}
-
-type cachedKeyVersionsEntry struct {
-	versions  []store.KeyVersionRecord
+type cachedVersionsEntry struct {
+	versions  []store.CredentialVersionRecord
 	expiresAt time.Time
 }
 
@@ -57,12 +52,10 @@ type runtimeAccelerator struct {
 	presetMu sync.RWMutex
 	presets  map[string]preset.BankPreset
 
-	metaMu       sync.RWMutex
-	apiKeys      map[string]cachedAPIKeyEntry
-	connections  map[string]cachedConnBundle
-	endpoints    map[string]cachedEndpointEntry
-	activeKeys   map[string]cachedKeyVersionsEntry
-	verifiableKV map[string]cachedKeyVersionsEntry
+	metaMu      sync.RWMutex
+	apiKeys     map[string]cachedAPIKeyEntry
+	connections map[string]cachedConnBundle
+	versions    map[string]cachedVersionsEntry
 
 	touchMu   sync.Mutex
 	lastTouch map[string]time.Time
@@ -82,30 +75,26 @@ type runtimeAccelerator struct {
 // Outputs: *runtimeAccelerator ready for concurrent runtime calls.
 func newRuntimeAccelerator(st *store.PostgresStore) *runtimeAccelerator {
 	return &runtimeAccelerator{
-		store:        st,
-		presets:      make(map[string]preset.BankPreset),
-		apiKeys:      make(map[string]cachedAPIKeyEntry),
-		connections:  make(map[string]cachedConnBundle),
-		endpoints:    make(map[string]cachedEndpointEntry),
-		activeKeys:   make(map[string]cachedKeyVersionsEntry),
-		verifiableKV: make(map[string]cachedKeyVersionsEntry),
-		lastTouch:    make(map[string]time.Time),
-		rsaSigs:      newRSASignatureMemo(rsaSignatureMemoTTL, rsaSignatureMemoMax),
+		store:       st,
+		presets:     make(map[string]preset.BankPreset),
+		apiKeys:     make(map[string]cachedAPIKeyEntry),
+		connections: make(map[string]cachedConnBundle),
+		versions:    make(map[string]cachedVersionsEntry),
+		lastTouch:   make(map[string]time.Time),
+		rsaSigs:     newRSASignatureMemo(rsaSignatureMemoTTL, rsaSignatureMemoMax),
 	}
 }
 
 // invalidateAll flushes mutable metadata caches immediately after any administrative key, connection, or endpoint mutation.
 //
-// Purpose: Guarantees zero stale reads after RevokeAppAPIKey, SetConnectionPaused, ConfigureEnvironment, or RotateCredential.
+// Purpose: Guarantees zero stale reads after RevokeAppAPIKey, SetConnectionPaused, credential configuration, rotation or retirement.
 // Inputs: None.
 // Outputs: None.
 func (a *runtimeAccelerator) invalidateAll() {
 	a.metaMu.Lock()
 	clear(a.apiKeys)
 	clear(a.connections)
-	clear(a.endpoints)
-	clear(a.activeKeys)
-	clear(a.verifiableKV)
+	clear(a.versions)
 	a.metaMu.Unlock()
 	a.lastExpireUnix.Store(0)
 }
@@ -191,111 +180,31 @@ func (a *runtimeAccelerator) getConnectionByAlias(tenantCtx context.Context, ali
 	return conn, nil
 }
 
-// getPartnerEndpoint resolves a PartnerEndpointRecord for (connectionID, environment) from cache or PostgreSQL.
+// liveVersions resolves the ACTIVE and unexpired VERIFY_ONLY versions of a credential environment, newest first.
 //
-// Purpose: Avoids repeated SQL lookups for partner client/partner header metadata on the hot path.
-// Inputs: ctx (request context), connectionID (UUID), environment ("sandbox"|"production").
-// Outputs: (store.PartnerEndpointRecord, error).
-func (a *runtimeAccelerator) getPartnerEndpoint(ctx context.Context, connectionID, environment string) (store.PartnerEndpointRecord, error) {
-	cacheKey := connectionID + "|" + environment
-	now := time.Now()
-	a.metaMu.RLock()
-	if entry, ok := a.endpoints[cacheKey]; ok && now.Before(entry.expiresAt) {
-		a.metaMu.RUnlock()
-		return entry.ep, nil
-	}
-	a.metaMu.RUnlock()
-
-	ep, err := a.store.GetPartnerEndpoint(ctx, connectionID, environment)
-	if err != nil {
-		return store.PartnerEndpointRecord{}, err
-	}
-	a.metaMu.Lock()
-	a.endpoints[cacheKey] = cachedEndpointEntry{
-		ep:        ep,
-		expiresAt: now.Add(runtimeMetaCacheTTL),
-	}
-	a.metaMu.Unlock()
-	return ep, nil
-}
-
-// getActiveKeyVersion resolves the active KeyVersionRecord for (connectionID, environment, keyRole) from cache or PostgreSQL.
-//
-// Purpose: Eliminates per-request key_versions SELECT round-trips on outbound signing while staying coherent on rotation/rewrap.
-// Inputs: ctx (request context), connectionID, environment, keyRole.
-// Outputs: (store.KeyVersionRecord, error).
-func (a *runtimeAccelerator) getActiveKeyVersion(ctx context.Context, connectionID, environment, keyRole string) (store.KeyVersionRecord, error) {
-	cacheKey := connectionID + "|" + environment + "|" + keyRole
-	now := time.Now()
-	a.metaMu.RLock()
-	if entry, ok := a.activeKeys[cacheKey]; ok && now.Before(entry.expiresAt) && len(entry.versions) == 1 {
-		kv := entry.versions[0]
-		a.metaMu.RUnlock()
-		return kv, nil
-	}
-	a.metaMu.RUnlock()
-
-	kv, err := a.store.GetActiveKeyVersion(ctx, connectionID, environment, keyRole)
-	if err != nil {
-		return store.KeyVersionRecord{}, err
-	}
-	a.metaMu.Lock()
-	a.activeKeys[cacheKey] = cachedKeyVersionsEntry{
-		versions:  []store.KeyVersionRecord{kv},
-		expiresAt: now.Add(runtimeMetaCacheTTL),
-	}
-	a.metaMu.Unlock()
-	return kv, nil
-}
-
-// listVerifiableKeyVersions resolves ACTIVE and unexpired VERIFY_ONLY keys, filtering VerifyUntil against refNow on every call.
-//
-// Purpose: Accelerates inbound callback verification while preserving exact sub-second grace-period expiration semantics.
-// Inputs: ctx (request context), connectionID, environment, keyRole, refNow (engine clock timestamp).
-// Outputs: ([]store.KeyVersionRecord, error).
-func (a *runtimeAccelerator) listVerifiableKeyVersions(
-	ctx context.Context,
-	connectionID, environment, keyRole string,
-	refNow time.Time,
-) ([]store.KeyVersionRecord, error) {
-	cacheKey := connectionID + "|" + environment + "|" + keyRole
+// Purpose: Serves outbound signing (the ACTIVE version) and inbound verification (every live version) from a
+// short-TTL cache while applying each grace deadline against refNow on every call.
+// Inputs: ctx (tenant context), credentialID, environment, refNow (engine clock).
+// Outputs: Live versions with keys loaded, or error.
+func (a *runtimeAccelerator) liveVersions(ctx context.Context, credentialID, environment string, refNow time.Time) ([]store.CredentialVersionRecord, error) {
+	cacheKey := credentialID + "|" + environment
 	wallNow := time.Now()
 	a.metaMu.RLock()
-	if entry, ok := a.verifiableKV[cacheKey]; ok && wallNow.Before(entry.expiresAt) {
-		filtered := filterUnexpiredKeyVersions(entry.versions, refNow)
-		a.metaMu.RUnlock()
-		return filtered, nil
-	}
+	entry, ok := a.versions[cacheKey]
 	a.metaMu.RUnlock()
-
-	list, err := a.store.ListVerifiableKeyVersions(ctx, connectionID, environment, keyRole, refNow)
-	if err != nil {
-		return nil, err
-	}
-	a.metaMu.Lock()
-	a.verifiableKV[cacheKey] = cachedKeyVersionsEntry{
-		versions:  slices.Clone(list),
-		expiresAt: wallNow.Add(runtimeMetaCacheTTL),
-	}
-	a.metaMu.Unlock()
-	return list, nil
-}
-
-// filterUnexpiredKeyVersions retains ACTIVE keys and VERIFY_ONLY keys whose VerifyUntil is strictly after refNow.
-//
-// Purpose: Ensures deterministic Engine clock advances expire cached VERIFY_ONLY keys immediately in memory.
-// Inputs: list ([]store.KeyVersionRecord), refNow (reference UTC timestamp).
-// Outputs: Filtered []store.KeyVersionRecord slice.
-func filterUnexpiredKeyVersions(list []store.KeyVersionRecord, refNow time.Time) []store.KeyVersionRecord {
-	out := make([]store.KeyVersionRecord, 0, len(list))
-	utcNow := refNow.UTC()
-	for _, kv := range list {
-		if kv.State == store.KeyStateActive ||
-			(kv.State == store.KeyStateVerifyOnly && kv.VerifyUntil != nil && kv.VerifyUntil.After(utcNow)) {
-			out = append(out, kv)
+	if !ok || !wallNow.Before(entry.expiresAt) {
+		list, err := a.store.ListCredentialVersions(ctx, credentialID, environment, true, refNow)
+		if err != nil {
+			return nil, err
 		}
+		entry = cachedVersionsEntry{versions: list, expiresAt: wallNow.Add(runtimeMetaCacheTTL)}
+		a.metaMu.Lock()
+		a.versions[cacheKey] = entry
+		a.metaMu.Unlock()
 	}
-	return out
+	return slices.DeleteFunc(slices.Clone(entry.versions), func(v store.CredentialVersionRecord) bool {
+		return !v.Live(refNow)
+	}), nil
 }
 
 // maybeTouchAppAPIKey updates app_api_keys.last_used_at synchronously on first touch and throttles repeat writes for 15s.
@@ -317,9 +226,9 @@ func (a *runtimeAccelerator) maybeTouchAppAPIKey(ctx context.Context, keyID stri
 	_ = a.store.TouchAppAPIKeyUsage(ctx, keyID, now)
 }
 
-// maybeExpireVerifyOnlyKeys executes ExpireVerifyOnlyKeys at most once per distinct engine clock second.
+// maybeExpireVerifyOnlyKeys executes ExpireVerifyOnlyVersions at most once per distinct engine clock second.
 //
-// Purpose: Eliminates redundant UPDATE key_versions scans on every VerifyInbound request while honoring simulated clock jumps.
+// Purpose: Eliminates redundant UPDATE credential_versions scans on every VerifyInbound request while honoring simulated clock jumps.
 // Inputs: ctx (request context), refNow (engine clock timestamp).
 // Outputs: None.
 func (a *runtimeAccelerator) maybeExpireVerifyOnlyKeys(ctx context.Context, refNow time.Time) {
@@ -329,7 +238,7 @@ func (a *runtimeAccelerator) maybeExpireVerifyOnlyKeys(ctx context.Context, refN
 		return
 	}
 	if a.lastExpireUnix.CompareAndSwap(prev, sec) {
-		if retired, err := a.store.ExpireVerifyOnlyKeys(ctx, refNow); err == nil && retired > 0 {
+		if retired, err := a.store.ExpireVerifyOnlyVersions(ctx, refNow); err == nil && retired > 0 {
 			a.invalidateAll()
 			a.lastExpireUnix.Store(sec)
 		}

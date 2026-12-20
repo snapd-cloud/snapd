@@ -67,7 +67,7 @@ func TestGeneratedCallback(t *testing.T) {
 	if !errors.Is(err, engine.ErrConflict) || dup.InboundClientSecret != "" {
 		t.Fatal("repeat issuance")
 	}
-	if _, err = e.ConfigureEnvironment(ctx, conn.Alias, "sandbox", engine.ConfigureEnvironmentRequest{OutboundBaseURL: "https://bank.example", OutboundClientKey: "out"}); err != nil {
+	if _, err = e.ConfigureCredentialEnvironment(ctx, conn.Alias, "sandbox", engine.ConfigureEnvironmentRequest{OutboundBaseURL: "https://bank.example", OutboundClientKey: "out"}); err != nil {
 		t.Fatal(err)
 	}
 	meta, err := e.CredentialMetadata(ctx, conn.Alias, "sandbox")

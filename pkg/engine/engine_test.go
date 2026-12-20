@@ -147,7 +147,7 @@ func TestFull4LegMutualHandshakeZeroCodeSwitchAndGraceRotation(t *testing.T) {
 	sbxInSecretV1 := "11111111-2222-3333-4444-555555555555"
 
 	// Phase 1 Onboarding: Configure Sandbox ONLY first!
-	sbxCfg, err := eng.ConfigureEnvironment(ctx, "nobu-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
+	sbxCfg, err := eng.ConfigureCredentialEnvironment(ctx, "nobu-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
 		OutboundBaseURL:       "https://sandbox-api.nobubank.com",
 		OutboundClientKey:     "nobu-sbx-client-key",
 		OutboundPartnerID:     "13b9142986a641dbb924a9e4755ddb30",
@@ -162,9 +162,9 @@ func TestFull4LegMutualHandshakeZeroCodeSwitchAndGraceRotation(t *testing.T) {
 		t.Fatalf("ConfigureEnvironment sandbox failed: %+v err=%v", sbxCfg, err)
 	}
 
-	pemStr, fp, zipBytes, err := eng.ExportPublicKeyBundle(ctx, "nobu-qris", store.EnvSandbox)
+	pemStr, fp, zipBytes, err := eng.ExportCredentialPublicKey(ctx, "nobu-qris", store.EnvSandbox)
 	if err != nil || pemStr == "" || len(fp) != 64 || len(zipBytes) == 0 {
-		t.Fatalf("ExportPublicKeyBundle failed: err=%v", err)
+		t.Fatalf("ExportCredentialPublicKey failed: err=%v", err)
 	}
 
 	// Issue snap_test_... and snap_live_... scoped API keys.
@@ -227,7 +227,7 @@ func TestFull4LegMutualHandshakeZeroCodeSwitchAndGraceRotation(t *testing.T) {
 	}
 
 	// Phase 2 Onboarding: Configure Production & verify Zero-Code Switch (same SignOutbound payload, only liveKey)!
-	_, err = eng.ConfigureEnvironment(ctx, "nobu-qris", store.EnvProduction, engine.ConfigureEnvironmentRequest{
+	_, err = eng.ConfigureCredentialEnvironment(ctx, "nobu-qris", store.EnvProduction, engine.ConfigureEnvironmentRequest{
 		OutboundBaseURL:       "https://api.nobubank.com",
 		OutboundClientKey:     "nobu-live-client-key",
 		OutboundPartnerID:     "live-partner-0071",
@@ -239,6 +239,14 @@ func TestFull4LegMutualHandshakeZeroCodeSwitchAndGraceRotation(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("ConfigureEnvironment production failed: %v", err)
+	}
+	// Production goes live per connection: configuring the credential alone keeps snap_live_ closed.
+	liveReq := engine.SignOutboundRequest{Connection: "nobu-qris", Method: "POST", Path: "/v1.2/qr/qr-mpm-generate/", AccessToken: "live-b2b-token", Body: qrisBody}
+	if _, err := eng.SignOutbound(ctx, liveKey.PlaintextKey, liveReq); !errors.Is(err, engine.ErrKeyNotActive) {
+		t.Fatalf("expected production to stay closed before activation, got %v", err)
+	}
+	if activated, err := eng.SetConnectionEnvironmentActive(ctx, "nobu-qris", store.EnvProduction, true, "ops"); err != nil || activated.ProdStatus != store.StatusActive {
+		t.Fatalf("activate production: %+v err=%v", activated, err)
 	}
 	liveLeg2, err := eng.SignOutbound(ctx, liveKey.PlaintextKey, engine.SignOutboundRequest{
 		Connection:  "nobu-qris",
@@ -277,13 +285,13 @@ func TestFull4LegMutualHandshakeZeroCodeSwitchAndGraceRotation(t *testing.T) {
 	_ = cbDigestSum
 	// Rotate inbound_callback_hmac from v1 -> v2 with 24h Grace Period!
 	sbxInSecretV2 := "77777777-6666-5555-4444-333333333333"
-	rotKV, err := eng.RotateCredential(ctx, "nobu-qris", store.EnvSandbox, engine.RotateCredentialRequest{
-		KeyRole:   store.KeyRoleInboundCallbackHMAC,
-		NewSecret: sbxInSecretV2,
-		Actor:     "secops",
+	rot, err := eng.RotateBankCredential(ctx, "nobu-qris", store.EnvSandbox, engine.RotateBankCredentialRequest{
+		InboundCallbackSecret: sbxInSecretV2,
+		Actor:                 "secops",
 	})
-	if err != nil || rotKV.Version != 2 {
-		t.Fatalf("RotateCredential failed: %+v err=%v", rotKV, err)
+	if err != nil || rot.Version.Version != 2 || rot.Previous == nil || rot.Previous.State != store.KeyStateVerifyOnly || rot.GraceHours != 24 ||
+		len(rot.ImpactedConnections) != 1 || rot.Version.InboundClientKey != "pjp-sbx-inbound-client" {
+		t.Fatalf("RotateBankCredential failed: %+v err=%v", rot, err)
 	}
 
 	// Bank still sends callback signed with OLD v1 secret 2 hours after rotation -> MUST SUCCEED during 24h Grace Period!
@@ -550,13 +558,13 @@ func TestEngineExhaustiveNegativesScopeIsolationAndRotations(t *testing.T) {
 		t.Fatalf("expected ErrConflict on duplicate connection alias, got %v", err)
 	}
 
-	if _, err := eng.ConfigureEnvironment(ctx, "bca-qris", "staging", engine.ConfigureEnvironmentRequest{}); !errors.Is(err, engine.ErrInvalidRequest) {
+	if _, err := eng.ConfigureCredentialEnvironment(ctx, "bca-qris", "staging", engine.ConfigureEnvironmentRequest{}); !errors.Is(err, engine.ErrInvalidRequest) {
 		t.Fatalf("expected ErrInvalidRequest on invalid environment, got %v", err)
 	}
-	if _, err := eng.ConfigureEnvironment(ctx, "bca-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{}); !errors.Is(err, engine.ErrInvalidRequest) {
+	if _, err := eng.ConfigureCredentialEnvironment(ctx, "bca-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{}); !errors.Is(err, engine.ErrInvalidRequest) {
 		t.Fatalf("expected ErrInvalidRequest on missing outboundBaseUrl, got %v", err)
 	}
-	if _, err := eng.ConfigureEnvironment(ctx, "missing-conn", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
+	if _, err := eng.ConfigureCredentialEnvironment(ctx, "missing-conn", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
 		OutboundBaseURL:   "https://sbx.bca.co.id",
 		OutboundClientKey: "ck",
 	}); !errors.Is(err, engine.ErrNotAvailable) {
@@ -564,14 +572,14 @@ func TestEngineExhaustiveNegativesScopeIsolationAndRotations(t *testing.T) {
 	}
 
 	// Secret byte-length policy rejection (10 bytes not in [36, 64]) & bad Bank PEM rejection.
-	if _, err := eng.ConfigureEnvironment(ctx, "bca-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
+	if _, err := eng.ConfigureCredentialEnvironment(ctx, "bca-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
 		OutboundBaseURL:      "https://sbx.bca.co.id",
 		OutboundClientKey:    "ck",
 		OutboundClientSecret: "too-short!",
 	}); !errors.Is(err, engine.ErrInvalidRequest) {
 		t.Fatalf("expected ErrInvalidRequest on 10-byte secret, got %v", err)
 	}
-	if _, err := eng.ConfigureEnvironment(ctx, "bca-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
+	if _, err := eng.ConfigureCredentialEnvironment(ctx, "bca-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
 		OutboundBaseURL:   "https://sbx.bca.co.id",
 		OutboundClientKey: "ck",
 		BankPublicKeyPEM:  "not-a-valid-pem",
@@ -579,18 +587,18 @@ func TestEngineExhaustiveNegativesScopeIsolationAndRotations(t *testing.T) {
 		t.Fatalf("expected ErrInvalidRequest on bad Bank PEM, got %v", err)
 	}
 
-	// ExportPublicKeyBundle before RSA key exists -> ErrKeyNotActive; missing connection -> ErrNotAvailable.
-	if _, _, _, err := eng.ExportPublicKeyBundle(ctx, "missing", store.EnvSandbox); !errors.Is(err, engine.ErrNotAvailable) {
-		t.Fatalf("expected ErrNotAvailable on ExportPublicKeyBundle missing conn, got %v", err)
+	// ExportCredentialPublicKey before RSA key exists -> ErrKeyNotActive; missing connection -> ErrNotAvailable.
+	if _, _, _, err := eng.ExportCredentialPublicKey(ctx, "missing", store.EnvSandbox); !errors.Is(err, engine.ErrNotAvailable) {
+		t.Fatalf("expected ErrNotAvailable on ExportCredentialPublicKey missing conn, got %v", err)
 	}
-	if _, _, _, err := eng.ExportPublicKeyBundle(ctx, "bca-qris", store.EnvSandbox); !errors.Is(err, engine.ErrKeyNotActive) {
+	if _, _, _, err := eng.ExportCredentialPublicKey(ctx, "bca-qris", store.EnvSandbox); !errors.Is(err, engine.ErrKeyNotActive) {
 		t.Fatalf("expected ErrKeyNotActive before RSA generated, got %v", err)
 	}
 
 	// Configure valid BCA sandbox credentials and exercise all 4 RotateCredential roles + negative rotation branches!
 	bankPriv, _ := snapcrypto.GenerateRSAKeyPair(2048)
 	bankPubPEM, _ := snapcrypto.EncodePublicKeyPEM(&bankPriv.PublicKey)
-	if _, err := eng.ConfigureEnvironment(ctx, "bca-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
+	if _, err := eng.ConfigureCredentialEnvironment(ctx, "bca-qris", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
 		OutboundBaseURL:       "https://sbx.bca.co.id",
 		OutboundClientKey:     "bca-ck-01",
 		OutboundClientSecret:  "11111111-2222-3333-4444-555555555555",
@@ -602,32 +610,60 @@ func TestEngineExhaustiveNegativesScopeIsolationAndRotations(t *testing.T) {
 		t.Fatalf("ConfigureEnvironment bca-qris failed: %v", err)
 	}
 
-	if _, err := eng.RotateCredential(ctx, "bca-qris", "bad-env", engine.RotateCredentialRequest{}); !errors.Is(err, engine.ErrInvalidRequest) {
-		t.Fatalf("expected ErrInvalidRequest on bad rotation env, got %v", err)
+	rotate := func(env string, req engine.RotateBankCredentialRequest) error {
+		_, err := eng.RotateBankCredential(ctx, "bca-qris", env, req)
+		return err
 	}
-	if _, err := eng.RotateCredential(ctx, "missing", store.EnvSandbox, engine.RotateCredentialRequest{}); !errors.Is(err, engine.ErrNotAvailable) {
-		t.Fatalf("expected ErrNotAvailable on missing rotation conn, got %v", err)
+	for _, tc := range []struct {
+		env  string
+		req  engine.RotateBankCredentialRequest
+		want error
+	}{
+		{"bad-env", engine.RotateBankCredentialRequest{}, engine.ErrInvalidRequest},
+		{store.EnvProduction, engine.RotateBankCredentialRequest{OutboundClientKey: "x"}, engine.ErrKeyNotActive},
+		{store.EnvSandbox, engine.RotateBankCredentialRequest{}, engine.ErrInvalidRequest},
+		{store.EnvSandbox, engine.RotateBankCredentialRequest{OutboundClientKey: "bca-ck-01"}, engine.ErrInvalidRequest},
+		{store.EnvSandbox, engine.RotateBankCredentialRequest{GraceHours: new(721), OutboundClientKey: "y"}, engine.ErrInvalidRequest},
+		{store.EnvSandbox, engine.RotateBankCredentialRequest{RSABits: 1024, RegenerateOutboundRSA: true}, engine.ErrInvalidRequest},
+		{store.EnvSandbox, engine.RotateBankCredentialRequest{OutboundClientSecret: "too-short"}, engine.ErrInvalidRequest},
+		{store.EnvSandbox, engine.RotateBankCredentialRequest{BankPublicKeyPEM: "not-a-pem"}, engine.ErrInvalidRequest},
+		{store.EnvSandbox, engine.RotateBankCredentialRequest{InboundCallbackSecret: "too-short"}, engine.ErrInvalidRequest},
+	} {
+		if err := rotate(tc.env, tc.req); !errors.Is(err, tc.want) {
+			t.Fatalf("rotate %s %+v: want %v, got %v", tc.env, tc.req, tc.want, err)
+		}
 	}
-	if _, err := eng.RotateCredential(ctx, "bca-qris", store.EnvSandbox, engine.RotateCredentialRequest{KeyRole: store.KeyRoleOutboundRSA, GraceHours: new(0)}); err != nil {
-		t.Fatalf("rotate outbound_rsa failed: %v", err)
+	if _, err := eng.RotateBankCredential(ctx, "missing", store.EnvSandbox, engine.RotateBankCredentialRequest{OutboundClientKey: "x"}); !errors.Is(err, engine.ErrNotAvailable) {
+		t.Fatalf("expected ErrNotAvailable on missing credential, got %v", err)
 	}
-	if _, err := eng.RotateCredential(ctx, "bca-qris", store.EnvSandbox, engine.RotateCredentialRequest{KeyRole: store.KeyRoleOutboundHMAC, NewSecret: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}); err != nil {
-		t.Fatalf("rotate outbound_hmac failed: %v", err)
+	// Our RSA key with zero grace: v1 is retired at once.
+	rsaRot, err := eng.RotateBankCredential(ctx, "bca-qris", store.EnvSandbox, engine.RotateBankCredentialRequest{RegenerateOutboundRSA: true, GraceHours: new(0)})
+	if err != nil || rsaRot.Previous == nil || rsaRot.Previous.State != store.KeyStateRetired || rsaRot.OutboundRSAPublicPEM == "" || rsaRot.GraceHours != 0 {
+		t.Fatalf("rotate outbound RSA: %+v err=%v", rsaRot, err)
 	}
-	if _, err := eng.RotateCredential(ctx, "bca-qris", store.EnvSandbox, engine.RotateCredentialRequest{KeyRole: store.KeyRoleOutboundHMAC}); !errors.Is(err, engine.ErrInvalidRequest) {
-		t.Fatalf("expected ErrInvalidRequest rotating outbound_hmac without secret, got %v", err)
+	// Everything at once: X-CLIENT-KEY, Client Secret, bank .pem, generated inbound client key and callback secret.
+	bank2, _ := snapcrypto.GenerateRSAKeyPair(2048)
+	bank2PEM, _ := snapcrypto.EncodePublicKeyPEM(&bank2.PublicKey)
+	all, err := eng.RotateBankCredential(ctx, "bca-qris", store.EnvSandbox, engine.RotateBankCredentialRequest{
+		OutboundClientKey:             "bca-ck-02",
+		OutboundPartnerID:             "partner-02",
+		PartnerCode:                   "0072",
+		OutboundClientSecret:          "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		BankPublicKeyPEM:              string(bank2PEM),
+		GenerateInboundClientKey:      true,
+		InboundPartnerID:              "in-partner-02",
+		GenerateInboundCallbackSecret: true,
+		GraceHours:                    new(48),
+		ClientKeyGenerator:            func() (string, error) { return "pjp-bca-in-02", nil },
+	})
+	if err != nil || all.Version.Version != 3 || len(all.Changed) != 8 || all.InboundClientKey != "pjp-bca-in-02" || len(all.InboundCallbackSecret) != 36 ||
+		!all.SecretShownOnce || all.Previous.VerifyUntil.Sub(*all.Previous.SupersededAt) != 48*time.Hour {
+		t.Fatalf("multi-component rotation: %+v err=%v", all, err)
 	}
-	if _, err := eng.RotateCredential(ctx, "bca-qris", store.EnvSandbox, engine.RotateCredentialRequest{KeyRole: store.KeyRoleInboundBankRSAPub, NewPublicPEM: string(bankPubPEM)}); err != nil {
-		t.Fatalf("rotate inbound_bank_rsa_pub failed: %v", err)
-	}
-	if _, err := eng.RotateCredential(ctx, "bca-qris", store.EnvSandbox, engine.RotateCredentialRequest{KeyRole: store.KeyRoleInboundBankRSAPub}); !errors.Is(err, engine.ErrInvalidRequest) {
-		t.Fatalf("expected ErrInvalidRequest rotating inbound_bank_rsa_pub without PEM, got %v", err)
-	}
-	if _, err := eng.RotateCredential(ctx, "bca-qris", store.EnvSandbox, engine.RotateCredentialRequest{KeyRole: store.KeyRoleInboundCallbackHMAC}); !errors.Is(err, engine.ErrInvalidRequest) {
-		t.Fatalf("expected ErrInvalidRequest rotating inbound_callback_hmac without secret, got %v", err)
-	}
-	if _, err := eng.RotateCredential(ctx, "bca-qris", store.EnvSandbox, engine.RotateCredentialRequest{KeyRole: "unknown_role"}); !errors.Is(err, engine.ErrInvalidRequest) {
-		t.Fatalf("expected ErrInvalidRequest on unsupported keyRole, got %v", err)
+	if _, err := eng.RotateBankCredential(ctx, "bca-qris", store.EnvSandbox, engine.RotateBankCredentialRequest{
+		GenerateInboundClientKey: true, ClientKeyGenerator: func() (string, error) { return "", nil },
+	}); !errors.Is(err, engine.ErrInvalidRequest) {
+		t.Fatalf("expected empty generated client key to fail, got %v", err)
 	}
 
 	// Pause & Revoke negative lookups + IssueAppAPIKey validation.
@@ -827,7 +863,7 @@ func TestEngineAsymmetricServiceDefaultClockAndMissingKeys(t *testing.T) {
 	}
 
 	// Configure endpoint WITHOUT generating RSA or HMAC secrets yet to test ErrKeyNotActive on all 3 runtime calls!
-	if _, err := eng.ConfigureEnvironment(ctx, "asym-conn", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
+	if _, err := eng.ConfigureCredentialEnvironment(ctx, "asym-conn", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
 		OutboundBaseURL:   "https://sbx.asym.id",
 		OutboundClientKey: "ck-asym",
 		InboundClientKey:  "in-asym",
@@ -867,7 +903,7 @@ func TestEngineAsymmetricServiceDefaultClockAndMissingKeys(t *testing.T) {
 	}
 
 	// Provision RSA + callback secret, then test asymmetric SignOutbound success AND invalid JSON VerifyInbound!
-	if _, err := eng.ConfigureEnvironment(ctx, "asym-conn", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
+	if _, err := eng.ConfigureCredentialEnvironment(ctx, "asym-conn", store.EnvSandbox, engine.ConfigureEnvironmentRequest{
 		OutboundBaseURL:       "https://sbx.asym.id",
 		OutboundClientKey:     "ck-asym",
 		InboundClientKey:      "in-asym",

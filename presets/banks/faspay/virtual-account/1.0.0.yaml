@@ -1,0 +1,155 @@
+apiVersion: snapd.cloud/v1
+kind: BankPreset
+metadata:
+  bankName: "PT Media Indonusa (Faspay)"
+  slug: faspay
+  paymentMethod: virtual-account
+  version: "1.0.0"
+  description: "Faspay SNAP Virtual Account. Faspay quirk: service calls are signed asymmetrically, not with HMAC: SHA256withRSA with the merchant's private key over METHOD:path:lowercase-hex(SHA-256(minified body)):X-TIMESTAMP, with no access token in the string to sign. Faspay signs its VA inquiry to the merchant (POST <merchant>/v1.0/transfer-va/inquiry) the same way with Faspay's key, verified with the Faspay public key. Other documented paths (/v1.0/debit/payment-host-to-host, /v1.0/qr/qr-mpm-generate, /account/v1.0/account-inquiry-external) use the same scheme but belong to other payment methods. The B2B token endpoint is not on the signature page, so no B2B leg is modelled. The outbound positive vector is Faspay's published sample (RSA-4096, pretty-printed body that json_compact_utf8 minifies to digest f7e939e8...). The header sample on the same page has two typos in X-SIGNATURE; the value under 'Generated Signature' is the correct one. The inquiry page publishes no signature, so its vector is synthetic."
+  status: community_contributed
+  lastChanged: "2026-12-20T00:00:00Z"
+  latestChanges: "Added Faspay SNAP Virtual Account preset with the official RSA Create VA signature sample."
+  source:
+    type: web_documentation
+    title: "Faspay: Signature SNAP"
+    url: https://docs.faspay.co.id/merchant-integration/api-reference-1/snap/signature-snap
+    reference: "Signature Request Sample (Create VA) and Verifying Signature Sample (VA Inquiry)"
+    contributors:
+      - '@snapd-maintainers'
+  changelog:
+    - date: "2026-12-20"
+      author: '@snapd-maintainers'
+      summary: "Added Faspay SNAP Virtual Account preset with the official RSA Create VA signature sample."
+  topology: MUTUAL_2_WAY
+wireRules:
+  headers:
+    b2bClientKey: X-CLIENT-KEY
+    servicePartnerId: X-PARTNER-ID
+    timestamp: X-TIMESTAMP
+    signature: X-SIGNATURE
+    authorization:
+      header: Authorization
+      stripPrefix: 'Bearer '
+    requiredMetadata:
+      - CHANNEL-ID
+      - X-EXTERNAL-ID
+  urlCanonicalization:
+    trailingSlash: preserve_verbatim
+    queryOrder: preserve_wire_order
+  bodyCanonicalization:
+    mode: json_compact_utf8
+    emptyBodyRule: sha256_empty_bytes
+    digestEncoding: hex_lower
+  secretPolicy:
+    allowedByteLengths:
+      - 36
+      - 64
+    custodianPublicExport: two_email_encrypted_zip
+legs:
+  outboundService:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /v1.0/transfer-va/create-va
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - BODY_DIGEST
+        - TIMESTAMP
+  inboundCallback:
+    algorithm: RSA_SHA256_PKCS1_V15
+    paths:
+      - POST /v1.0/transfer-va/inquiry
+    stringToSign:
+      delimiter: ':'
+      segments:
+        - HTTP_METHOD
+        - RELATIVE_URL
+        - BODY_DIGEST
+        - TIMESTAMP
+bundledVectors:
+  - name: "outboundService_valid_official_faspay_sample"
+    leg: "outboundService"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/v1.0/transfer-va/create-va"
+    timestamp: "2022-12-12T16:00:00+07:00"
+    body: "{\n    \"virtualAccountName\": \"Jokul Doe\",\n    \"virtualAccountEmail\": \"jokul@email.com\",\n    \"virtualAccountPhone\": \"6281828384858\",\n    \"trxId\": \"abcdefgh1234\",\n    \"totalAmount\":\n    {\n        \"value\": \"12345678.00\",\n        \"currency\": \"IDR\"\n    },\n    \"expiredDate\": \"2020-12-31T23:59:59-07:00\",\n    \"additionalInfo\":\n    {\n        \"billDate\": \"2020-12-31T23:59:59-07:00\",\n        \"channelCode\": \"402\",\n        \"billDescription\": \"Maintenance\"\n    }\n}"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAvMf/FcbYqDVzWuxNnhf4
+      Agg15+66+rfnVWZJZZvHkz9RPkYR/D3dtbeqfKhK6JnlqUaQDMIV2bUULB33vsjC
+      DjYqv+bH8cISHCAU62VU3m4a0pLdAJH6uzz3Ebj+nCNDFzEkQZ/51DzrqqAuZ2En
+      kW2aYht5DCRjiYqrtHoabsEZh+uGGwQK7gT/cNT/wVMgYWY2NZSeBeWvn/8FBVQn
+      AxEAzH1c2lq1Wrrxk5m6Fbxj5Gaovlfzr1Ijh77FB+0YIiD5RmuucaOmTHOq/7Uo
+      fEburu1xqFY3XaTSNmAiG5Udp/ntt7H3ZqyRpMwAZyo9RApwMbVh1Z+SfJbzHCoq
+      i6Ex7+jFnxDHs+/JxTRsCtHNT3pzrYjq4gl0ot8+SJXKqvtnT0A0W8BIMbzlP9nU
+      KEa9SD4zF1hnbP4hhYXUMaWEi/PUCYGJQMZcPsnXnoJVCEarg5Ni1QTHky5nkbWF
+      sLbiZZiR87ImLt3nWOUyJD6VolCvU5m8EANx9JFqFWEF9BNcr/ZJeoEj8TyPK3RT
+      lsAFJ7+asDWSAW9xsb9mcu4hviQfD/eECDibZBnTogWS1uyDZrKM6e/UTbCA8Lyv
+      gMej2NRfC+XYT7W2ul24f7NrMyzGDoHZaLmzoxqeq8NSvtssxr1jkiqLl6TqLMs0
+      zse7yH+idgmfhLnQ2rZPmNUCAwEAAQ==
+      -----END PUBLIC KEY-----
+    expectedStringToSign: "POST:/v1.0/transfer-va/create-va:f7e939e8227670a065e4a6f99b42346bfa20724a8e3c775be93b57c95c954dfd:2022-12-12T16:00:00+07:00"
+    signature: "nDbaEgmkto+t9zyADVFwTmnKICKENHg/+dtGAUyoxoZr0pHBZ3KC4JrLCrXtqRqf2FbsTK2kUBlCfRjTkJ0rZ+KCPdJ/J4GszU71vf3G7Iip6nPUhG/Cxsj2dXbEojhHvBSp+gYGugTGiMbEZ4VhVLUFGMKFoi87mGRruuJdX/FXdWMd0b5+yPfthmdOTbULNzhjVNZMDCGmhQ722ua8pS5IVSZE92h0qPA352vLef/4Sbmaljxs/QyIZG7S264xnMhQ+GN4M1Gn/x32ZAqQsRA+6CoK0F1sQlwl4S1eskjoksvxbDnTWViVVWIhPylb+7bMsYT3NYxhVLnbWIQ8Y7HV4VHScyG6IOILKtvoOqY5z1w5rSSTJub3ZolJz/7jpe+/BjozkEYiiG7jn6bD/T5HWMKuub56HGP5/mbKXSVtgfA8QzlCH7574mD+xK/bteT1LPBRsQXUpiuCNCmCx4Et6ln0lJPb52PyOMP0op96OJT6636gqZci/N+j2XpovR4HAIdw5chjBY28MmYg4CBjcoXLcYcA6YSVIRQ3/iIS+uG/dfHsrxIjWxtFuDrOyPrdvhQg0BL+vF5CfKbDKs/o/3fanPGlyEyjV3Ca9/goK4SCZ3KDTmSEhPLZ9F3fMAuL6ufGQL1ZinlWuynqegDacfr1GZRcUVBSLaZI0dg="
+  - name: "outboundService_tampered_body_rejected"
+    leg: "outboundService"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/v1.0/transfer-va/create-va"
+    timestamp: "2022-12-12T16:00:00+07:00"
+    body: "{\n    \"virtualAccountName\": \"Jokul Doe\",\n    \"virtualAccountEmail\": \"jokul@email.com\",\n    \"virtualAccountPhone\": \"6281828384858\",\n    \"trxId\": \"abcdefgh1234\",\n    \"totalAmount\":\n    {\n        \"value\": \"12345679.00\",\n        \"currency\": \"IDR\"\n    },\n    \"expiredDate\": \"2020-12-31T23:59:59-07:00\",\n    \"additionalInfo\":\n    {\n        \"billDate\": \"2020-12-31T23:59:59-07:00\",\n        \"channelCode\": \"402\",\n        \"billDescription\": \"Maintenance\"\n    }\n}"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAvMf/FcbYqDVzWuxNnhf4
+      Agg15+66+rfnVWZJZZvHkz9RPkYR/D3dtbeqfKhK6JnlqUaQDMIV2bUULB33vsjC
+      DjYqv+bH8cISHCAU62VU3m4a0pLdAJH6uzz3Ebj+nCNDFzEkQZ/51DzrqqAuZ2En
+      kW2aYht5DCRjiYqrtHoabsEZh+uGGwQK7gT/cNT/wVMgYWY2NZSeBeWvn/8FBVQn
+      AxEAzH1c2lq1Wrrxk5m6Fbxj5Gaovlfzr1Ijh77FB+0YIiD5RmuucaOmTHOq/7Uo
+      fEburu1xqFY3XaTSNmAiG5Udp/ntt7H3ZqyRpMwAZyo9RApwMbVh1Z+SfJbzHCoq
+      i6Ex7+jFnxDHs+/JxTRsCtHNT3pzrYjq4gl0ot8+SJXKqvtnT0A0W8BIMbzlP9nU
+      KEa9SD4zF1hnbP4hhYXUMaWEi/PUCYGJQMZcPsnXnoJVCEarg5Ni1QTHky5nkbWF
+      sLbiZZiR87ImLt3nWOUyJD6VolCvU5m8EANx9JFqFWEF9BNcr/ZJeoEj8TyPK3RT
+      lsAFJ7+asDWSAW9xsb9mcu4hviQfD/eECDibZBnTogWS1uyDZrKM6e/UTbCA8Lyv
+      gMej2NRfC+XYT7W2ul24f7NrMyzGDoHZaLmzoxqeq8NSvtssxr1jkiqLl6TqLMs0
+      zse7yH+idgmfhLnQ2rZPmNUCAwEAAQ==
+      -----END PUBLIC KEY-----
+    signature: "nDbaEgmkto+t9zyADVFwTmnKICKENHg/+dtGAUyoxoZr0pHBZ3KC4JrLCrXtqRqf2FbsTK2kUBlCfRjTkJ0rZ+KCPdJ/J4GszU71vf3G7Iip6nPUhG/Cxsj2dXbEojhHvBSp+gYGugTGiMbEZ4VhVLUFGMKFoi87mGRruuJdX/FXdWMd0b5+yPfthmdOTbULNzhjVNZMDCGmhQ722ua8pS5IVSZE92h0qPA352vLef/4Sbmaljxs/QyIZG7S264xnMhQ+GN4M1Gn/x32ZAqQsRA+6CoK0F1sQlwl4S1eskjoksvxbDnTWViVVWIhPylb+7bMsYT3NYxhVLnbWIQ8Y7HV4VHScyG6IOILKtvoOqY5z1w5rSSTJub3ZolJz/7jpe+/BjozkEYiiG7jn6bD/T5HWMKuub56HGP5/mbKXSVtgfA8QzlCH7574mD+xK/bteT1LPBRsQXUpiuCNCmCx4Et6ln0lJPb52PyOMP0op96OJT6636gqZci/N+j2XpovR4HAIdw5chjBY28MmYg4CBjcoXLcYcA6YSVIRQ3/iIS+uG/dfHsrxIjWxtFuDrOyPrdvhQg0BL+vF5CfKbDKs/o/3fanPGlyEyjV3Ca9/goK4SCZ3KDTmSEhPLZ9F3fMAuL6ufGQL1ZinlWuynqegDacfr1GZRcUVBSLaZI0dg="
+  - name: "inboundCallback_valid_synthetic"
+    leg: "inboundCallback"
+    expectValid: true
+    method: "POST"
+    relativeUrl: "/v1.0/transfer-va/inquiry"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerServiceId\":\" 88899\",\"customerNo\":\"12345678901234567890\",\"virtualAccountNo\":\" 08889912345678901234567890\",\"inquiryRequestId\":\"abcdef-123456-abcdef\"}"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    expectedStringToSign: "POST:/v1.0/transfer-va/inquiry:f48f75d4bbea59b020a022b955eacc1b869567bceaedff39482dce8a8e801cf8:2026-12-20T10:00:00+07:00"
+    signature: "Sv0Yr6q62orwVOQGa8xRmGHrcq1LdDCo9M+XpduNqspr7TbN5bx/CN3gUI/2OaIrn7LidKAPpmW7mC1WgjJ17HvNJZJQjnyw84ZbExjjR2Ae/uYd36vs6httco/XsnwyCJHnaV2yjYrRcMclBl3PjI45HLPN9GsJIbm/i2luk04XhhiQCGlPM8I/qDExEAFNH+6IVBu9As4WoV0C2HMKSaJgpbV5B2dbsW0eEsYc4zcLl13ezQBj2A5LKgl6zieOrb+RpI7jHw2urkiD8d3Ezqe57dNjpaXm16npoqzmckEdGwJ6spnLt8wVjXqKJ28FGTuZ1LCAyTN/PQDSmJe25g=="
+  - name: "inboundCallback_tampered_body_rejected"
+    leg: "inboundCallback"
+    expectValid: false
+    method: "POST"
+    relativeUrl: "/v1.0/transfer-va/inquiry"
+    timestamp: "2026-12-20T10:00:00+07:00"
+    body: "{\"partnerServiceId\":\"88899\",\"customerNo\":\"12345678901234567890\",\"virtualAccountNo\":\" 08889912345678901234567890\",\"inquiryRequestId\":\"abcdef-123456-abcdef\"}"
+    publicKeyPem: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAot4RCl9zgMceHTUx8JDb
+      7eUCJXQOuF3Ry+5wY9o/Ehflc0j023gXHwz9rl+QmbKj0Q3lt95fZzhbg7B9oZMe
+      bhYowsGQAZufdm/OHKGxOVPsHKheVDIeUeHpwaAJlOwlMzEXjdoKMGACnO2Snz4x
+      snrGjvJFws9tK6SD/ONNpZWforMsjLbqgJVfkDegn5iIYeRf1Ya4i/yMiPVjzTFt
+      Y63vU3lAkvP1UhnHYLWhZBOoO5VmAKitnACRy43pMCkgXN0b+crOeUWX2I+SHFwJ
+      9vTUJj2aRgVZOWcWSBNoFhB2Cqb/SvZUswM36OQV2IrOLPEQxrcPsyAv7i5hZj24
+      KQIDAQAB
+      -----END PUBLIC KEY-----
+    signature: "Sv0Yr6q62orwVOQGa8xRmGHrcq1LdDCo9M+XpduNqspr7TbN5bx/CN3gUI/2OaIrn7LidKAPpmW7mC1WgjJ17HvNJZJQjnyw84ZbExjjR2Ae/uYd36vs6httco/XsnwyCJHnaV2yjYrRcMclBl3PjI45HLPN9GsJIbm/i2luk04XhhiQCGlPM8I/qDExEAFNH+6IVBu9As4WoV0C2HMKSaJgpbV5B2dbsW0eEsYc4zcLl13ezQBj2A5LKgl6zieOrb+RpI7jHw2urkiD8d3Ezqe57dNjpaXm16npoqzmckEdGwJ6spnLt8wVjXqKJ28FGTuZ1LCAyTN/PQDSmJe25g=="

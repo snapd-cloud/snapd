@@ -95,6 +95,9 @@ type Config struct {
 	Catalog *preset.Catalog
 	Hook    RuntimeHook
 	Now     Clock
+	// GraceDefault returns the rotation grace window (hours) used when a credential has no override for an
+	// environment. Nil means 24 hours for both environments. Results are clamped to 0..store.MaxGraceHours.
+	GraceDefault func(ctx context.Context, environment string) int
 }
 
 // Engine coordinates headless SNAP BI 4-leg runtime cryptography, key rotation grace windows, and preset contributions.
@@ -105,6 +108,8 @@ type Engine struct {
 	hook    RuntimeHook
 	now     Clock
 	accel   *runtimeAccelerator
+
+	graceDefault func(ctx context.Context, environment string) int
 }
 
 // New constructs a headless SNAP cryptographic Engine.
@@ -127,6 +132,8 @@ func New(cfg Config) (*Engine, error) {
 		hook:    cfg.Hook,
 		now:     clock,
 		accel:   newRuntimeAccelerator(cfg.Store),
+
+		graceDefault: cfg.GraceDefault,
 	}, nil
 }
 
@@ -351,18 +358,20 @@ func (e *Engine) GetPreset(ctx context.Context, slug, paymentMethod, version str
 }
 
 // CreateConnectionRequest holds parameters for registering a bank connection bound to a specific preset version.
+// Credential names the shared bank credential to sign with; when empty a credential named after the alias is created.
 type CreateConnectionRequest struct {
 	Alias               string `json:"alias"`
 	BankSlug            string `json:"bankSlug"`
 	PaymentMethod       string `json:"paymentMethod"`
 	PresetVersion       string `json:"presetVersion"`
+	Credential          string `json:"credential,omitempty"`
 	AntiReplayWindowSec int    `json:"antiReplayWindowSec,omitzero"`
-	RotationGraceHours  int    `json:"rotationGraceHours,omitzero"`
 }
 
 // CreateConnection snapshots an immutable SHA-256-locked bank preset version into a new dual-environment connection.
 //
-// Purpose: Implements Step 1 onboarding (`FR-01` & `FR-03`) isolating active connections from future preset PR edits.
+// Purpose: Implements Step 1 onboarding (`FR-01` & `FR-03`) isolating active connections from future preset PR edits,
+// and binds the connection to a shared bank credential so several services of one bank reuse one set of keys.
 // Inputs: ctx (request context), req (CreateConnectionRequest).
 // Outputs: store.ConnectionRecord, or ErrInvalidRequest / ErrNotAvailable / ErrConflict.
 func (e *Engine) CreateConnection(ctx context.Context, req CreateConnectionRequest) (store.ConnectionRecord, error) {
@@ -374,17 +383,46 @@ func (e *Engine) CreateConnection(ctx context.Context, req CreateConnectionReque
 	if err != nil {
 		return store.ConnectionRecord{}, err
 	}
+	if _, err := e.store.GetConnectionByAlias(ctx, alias); err == nil {
+		return store.ConnectionRecord{}, fmt.Errorf("%w: connection alias %q already exists", ErrConflict, alias)
+	}
+
+	var cred store.BankCredentialRecord
+	if name := strings.TrimSpace(req.Credential); name != "" {
+		if cred, err = e.credentialByName(ctx, name); err != nil {
+			return store.ConnectionRecord{}, err
+		}
+		if cred.BankSlug != presetRec.Slug {
+			return store.ConnectionRecord{}, fmt.Errorf("%w: credential %q belongs to bank %q, not %q", ErrInvalidRequest, cred.Name, cred.BankSlug, presetRec.Slug)
+		}
+	} else {
+		cred, err = e.store.CreateCredential(ctx, store.BankCredentialRecord{Name: alias, BankSlug: presetRec.Slug, BankName: presetRec.BankName})
+		if errors.Is(err, store.ErrConflict) {
+			return store.ConnectionRecord{}, fmt.Errorf("%w: credential %q already exists, pass it as credential to share it", ErrConflict, alias)
+		}
+		if err != nil {
+			return store.ConnectionRecord{}, err
+		}
+	}
+
+	sandboxStatus := store.StatusUnconfigured
+	if active, ok, err := e.activeVersion(ctx, cred.ID, store.EnvSandbox); err != nil {
+		return store.ConnectionRecord{}, err
+	} else if ok && active.OutboundClientKey != "" {
+		sandboxStatus = store.StatusActive
+	}
 
 	conn, err := e.store.CreateConnection(ctx, store.ConnectionRecord{
 		Alias:               alias,
+		CredentialID:        cred.ID,
 		BankSlug:            presetRec.Slug,
 		BankName:            presetRec.BankName,
 		PaymentMethod:       presetRec.PaymentMethod,
 		PresetVersion:       presetRec.Version,
 		ProfileYAMLSnapshot: presetRec.SchemaYAML,
 		ProfileHashSHA256:   presetRec.SchemaHash,
+		SandboxStatus:       sandboxStatus,
 		AntiReplayWindowSec: cmp.Or(req.AntiReplayWindowSec, 300),
-		RotationGraceHours:  cmp.Or(req.RotationGraceHours, 24),
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) {
@@ -392,6 +430,7 @@ func (e *Engine) CreateConnection(ctx context.Context, req CreateConnectionReque
 		}
 		return store.ConnectionRecord{}, err
 	}
+	e.accel.invalidateAll()
 	return conn, nil
 }
 
@@ -404,7 +443,8 @@ func (e *Engine) ListConnections(ctx context.Context) ([]store.ConnectionRecord,
 	return e.store.ListConnections(ctx)
 }
 
-// ConfigureEnvironmentRequest carries 2-way credentials for either `sandbox` or `production` on a connection.
+// ConfigureEnvironmentRequest carries 2-way credentials for either `sandbox` or `production` of a bank credential.
+// Empty fields keep their current value. A non-empty value for an identifier or key that is already set rotates it.
 type ConfigureEnvironmentRequest struct {
 	OutboundBaseURL       string `json:"outboundBaseUrl"`
 	OutboundClientKey     string `json:"outboundClientKey"`
@@ -417,12 +457,16 @@ type ConfigureEnvironmentRequest struct {
 	InboundCallbackSecret string `json:"inboundCallbackSecret,omitempty"`
 	GenerateOutboundRSA   bool   `json:"generateOutboundRsa,omitzero"`
 	RSABits               int    `json:"rsaBits,omitzero"`
+	Actor                 string `json:"actor,omitempty"`
 }
 
 // ConfigureEnvironmentResult summarizes non-secret versions and public key metadata provisioned for an environment tab.
 type ConfigureEnvironmentResult struct {
-	ConnectionAlias        string `json:"connectionAlias"`
+	Credential             string `json:"credential"`
 	Environment            string `json:"environment"`
+	CredentialVersion      int    `json:"credentialVersion"`
+	Rotated                bool   `json:"rotated"`
+	GraceHours             int    `json:"graceHours,omitzero"`
 	OutboundRSAVersion     int    `json:"outboundRsaVersion,omitzero"`
 	OutboundRSAPublicPEM   string `json:"outboundRsaPublicPem,omitempty"`
 	OutboundRSAFingerprint string `json:"outboundRsaFingerprint,omitempty"`
@@ -430,199 +474,6 @@ type ConfigureEnvironmentResult struct {
 	InboundBankRSAVersion  int    `json:"inboundBankRsaVersion,omitzero"`
 	InboundBankFingerprint string `json:"inboundBankFingerprint,omitempty"`
 	InboundCallbackVersion int    `json:"inboundCallbackVersion,omitzero"`
-}
-
-// ConfigureEnvironment provisions 2-way Sandbox or Production credentials using write-only KMS envelope sealing.
-//
-// Purpose: Implements staged 2-phase bank onboarding (`Tab Sandbox` first, `Tab Production` later) with zero secret readback.
-// Inputs: ctx (request context), alias (connection alias), environment ("sandbox"|"production"), req (ConfigureEnvironmentRequest).
-// Outputs: ConfigureEnvironmentResult containing public fingerprints and key versions, or error.
-func (e *Engine) ConfigureEnvironment(
-	ctx context.Context,
-	alias, environment string,
-	req ConfigureEnvironmentRequest,
-) (ConfigureEnvironmentResult, error) {
-	if environment != store.EnvSandbox && environment != store.EnvProduction {
-		return ConfigureEnvironmentResult{}, fmt.Errorf("%w: environment must be sandbox or production", ErrInvalidRequest)
-	}
-	if strings.TrimSpace(req.OutboundBaseURL) == "" || strings.TrimSpace(req.OutboundClientKey) == "" {
-		return ConfigureEnvironmentResult{}, fmt.Errorf("%w: outboundBaseUrl and outboundClientKey are required", ErrInvalidRequest)
-	}
-
-	conn, err := e.store.GetConnectionByAlias(ctx, alias)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return ConfigureEnvironmentResult{}, ErrNotAvailable
-		}
-		return ConfigureEnvironmentResult{}, err
-	}
-
-	_, err = e.store.UpsertPartnerEndpoint(ctx, store.PartnerEndpointRecord{
-		ConnectionID:      conn.ID,
-		Environment:       environment,
-		OutboundBaseURL:   strings.TrimRight(strings.TrimSpace(req.OutboundBaseURL), "/"),
-		OutboundClientKey: strings.TrimSpace(req.OutboundClientKey),
-		OutboundPartnerID: cmp.Or(strings.TrimSpace(req.OutboundPartnerID), strings.TrimSpace(req.OutboundClientKey)),
-		PartnerCode:       strings.TrimSpace(req.PartnerCode),
-		InboundClientKey:  strings.TrimSpace(req.InboundClientKey),
-		InboundPartnerID:  strings.TrimSpace(req.InboundPartnerID),
-	})
-	if err != nil {
-		return ConfigureEnvironmentResult{}, err
-	}
-
-	grace := time.Duration(conn.RotationGraceHours) * time.Hour
-	res := ConfigureEnvironmentResult{
-		ConnectionAlias: conn.Alias,
-		Environment:     environment,
-	}
-
-	if req.GenerateOutboundRSA {
-		kv, err := e.rotateOutboundRSA(ctx, conn, environment, cmp.Or(req.RSABits, 2048), grace)
-		if err != nil {
-			return ConfigureEnvironmentResult{}, err
-		}
-		res.OutboundRSAVersion = kv.Version
-		res.OutboundRSAPublicPEM = kv.PublicPEM
-		res.OutboundRSAFingerprint = kv.FingerprintSHA256
-	}
-
-	if req.OutboundClientSecret != "" {
-		kv, err := e.rotateHMACSecret(ctx, conn, environment, store.DirectionOutbound, store.KeyRoleOutboundHMAC, []byte(req.OutboundClientSecret), grace)
-		if err != nil {
-			return ConfigureEnvironmentResult{}, err
-		}
-		res.OutboundHMACVersion = kv.Version
-	}
-
-	if strings.TrimSpace(req.BankPublicKeyPEM) != "" {
-		kv, err := e.rotateInboundBankPublicKey(ctx, conn, environment, []byte(req.BankPublicKeyPEM), grace)
-		if err != nil {
-			return ConfigureEnvironmentResult{}, err
-		}
-		res.InboundBankRSAVersion = kv.Version
-		res.InboundBankFingerprint = kv.FingerprintSHA256
-	}
-
-	if req.InboundCallbackSecret != "" {
-		kv, err := e.rotateHMACSecret(ctx, conn, environment, store.DirectionInbound, store.KeyRoleInboundCallbackHMAC, []byte(req.InboundCallbackSecret), grace)
-		if err != nil {
-			return ConfigureEnvironmentResult{}, err
-		}
-		res.InboundCallbackVersion = kv.Version
-	}
-
-	if err := e.store.SetConnectionEnvStatus(ctx, conn.ID, environment, store.StatusActive); err != nil {
-		return ConfigureEnvironmentResult{}, err
-	}
-	e.accel.invalidateAll()
-	return res, nil
-}
-
-// RotateCredentialRequest specifies a 1-click key rotation operation on one of the 4 SNAP credential roles.
-type RotateCredentialRequest struct {
-	KeyRole      string `json:"keyRole"`
-	NewSecret    string `json:"newSecret,omitempty"`
-	NewPublicPEM string `json:"newPublicPem,omitempty"`
-	RSABits      int    `json:"rsaBits,omitzero"`
-	GraceHours   *int   `json:"graceHours,omitzero"`
-	Actor        string `json:"actor,omitempty"`
-}
-
-// RotateCredential performs a 1-Click Key Rotation placing the previous key into `VERIFY_ONLY` for the grace window.
-//
-// Purpose: Implements zero-downtime key rotation (`FR-12`) across RSA and HMAC roles independently per environment.
-// Inputs: ctx (request context), alias (connection alias), environment ("sandbox"|"production"), req (RotateCredentialRequest).
-// Outputs: Newly activated store.KeyVersionRecord, or error.
-func (e *Engine) RotateCredential(
-	ctx context.Context,
-	alias, environment string,
-	req RotateCredentialRequest,
-) (store.KeyVersionRecord, error) {
-	if environment != store.EnvSandbox && environment != store.EnvProduction {
-		return store.KeyVersionRecord{}, fmt.Errorf("%w: invalid environment %q", ErrInvalidRequest, environment)
-	}
-	conn, err := e.store.GetConnectionByAlias(ctx, alias)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return store.KeyVersionRecord{}, ErrNotAvailable
-		}
-		return store.KeyVersionRecord{}, err
-	}
-
-	graceHours := conn.RotationGraceHours
-	if req.GraceHours != nil {
-		graceHours = max(*req.GraceHours, 0)
-	}
-	grace := time.Duration(graceHours) * time.Hour
-
-	var kv store.KeyVersionRecord
-	switch req.KeyRole {
-	case store.KeyRoleOutboundRSA:
-		kv, err = e.rotateOutboundRSA(ctx, conn, environment, cmp.Or(req.RSABits, 2048), grace)
-	case store.KeyRoleOutboundHMAC:
-		if req.NewSecret == "" {
-			return store.KeyVersionRecord{}, fmt.Errorf("%w: newSecret is required for outbound_hmac rotation", ErrInvalidRequest)
-		}
-		kv, err = e.rotateHMACSecret(ctx, conn, environment, store.DirectionOutbound, store.KeyRoleOutboundHMAC, []byte(req.NewSecret), grace)
-	case store.KeyRoleInboundBankRSAPub:
-		if strings.TrimSpace(req.NewPublicPEM) == "" {
-			return store.KeyVersionRecord{}, fmt.Errorf("%w: newPublicPem is required for inbound_bank_rsa_pub rotation", ErrInvalidRequest)
-		}
-		kv, err = e.rotateInboundBankPublicKey(ctx, conn, environment, []byte(req.NewPublicPEM), grace)
-	case store.KeyRoleInboundCallbackHMAC:
-		if req.NewSecret == "" {
-			return store.KeyVersionRecord{}, fmt.Errorf("%w: newSecret is required for inbound_callback_hmac rotation", ErrInvalidRequest)
-		}
-		kv, err = e.rotateHMACSecret(ctx, conn, environment, store.DirectionInbound, store.KeyRoleInboundCallbackHMAC, []byte(req.NewSecret), grace)
-	default:
-		return store.KeyVersionRecord{}, fmt.Errorf("%w: unsupported keyRole %q", ErrInvalidRequest, req.KeyRole)
-	}
-	if err != nil {
-		return store.KeyVersionRecord{}, err
-	}
-	e.accel.invalidateAll()
-
-	_ = e.store.AppendAuditEvent(ctx, store.AuditEventRecord{
-		OccurredAt:      e.now(),
-		Actor:           cmp.Or(strings.TrimSpace(req.Actor), "admin"),
-		Action:          "KEY_ROTATED",
-		ConnectionAlias: conn.Alias,
-		Environment:     environment,
-		Direction:       req.KeyRole,
-		MethodPath:      req.KeyRole,
-		KeyVersion:      kv.Version,
-		Result:          "OK",
-		ReasonCode:      diagnosis.ReasonOK,
-	})
-	return kv, nil
-}
-
-// ExportPublicKeyBundle returns our active outbound RSA public key PEM, SHA-256 fingerprint, and `.zip` archive bytes.
-//
-// Purpose: Enables custodian public key delivery (`public_key.pem` or `.zip` bundle) to the bank partner (`FR-13`).
-// Inputs: ctx (request context), alias (connection alias), environment ("sandbox"|"production").
-// Outputs: (pemString string, fingerprint string, zipBytes []byte, error).
-func (e *Engine) ExportPublicKeyBundle(ctx context.Context, alias, environment string) (string, string, []byte, error) {
-	conn, err := e.store.GetConnectionByAlias(ctx, alias)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return "", "", nil, ErrNotAvailable
-		}
-		return "", "", nil, err
-	}
-	kv, err := e.store.GetActiveKeyVersion(ctx, conn.ID, environment, store.KeyRoleOutboundRSA)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return "", "", nil, ErrKeyNotActive
-		}
-		return "", "", nil, err
-	}
-	pub, err := snapcrypto.ParsePublicKeyPEM([]byte(kv.PublicPEM))
-	if err != nil {
-		return "", "", nil, err
-	}
-	return publicBundle(conn.Alias, environment, kv.PublicPEM, pub)
 }
 
 // Purpose: Keep public exports atomic when ZIP creation fails.
@@ -773,7 +624,7 @@ type SignedOutboundResponse struct {
 // Purpose: Signs the matched B2B route and records the token operation.
 // Inputs: Authorized tenant context, resolved records, pinned preset, matched path, timestamp and start time.
 // Outputs: Signed bank request or a validation, signing or audit error.
-func (e *Engine) signResolvedB2B(ctx context.Context, apiKey store.AppAPIKeyRecord, conn store.ConnectionRecord, ep store.PartnerEndpointRecord, profile preset.BankPreset, targetPath, timestamp string, start time.Time) (SignedOutboundResponse, error) {
+func (e *Engine) signResolvedB2B(ctx context.Context, apiKey store.AppAPIKeyRecord, conn store.ConnectionRecord, ver store.CredentialVersionRecord, profile preset.BankPreset, targetPath, timestamp string, start time.Time) (SignedOutboundResponse, error) {
 	leg := profile.Legs.OutboundB2BToken
 	ts := cmp.Or(strings.TrimSpace(timestamp), formatWIBTimestamp(e.now()))
 	if _, err := canonical.ParseAndValidateTimestamp(ts, time.Time{}, 0); err != nil {
@@ -783,22 +634,19 @@ func (e *Engine) signResolvedB2B(ctx context.Context, apiKey store.AppAPIKeyReco
 	sts, _, err := canonical.BuildStringToSign(profile.CanonicalSpecForLeg(leg), canonical.Input{
 		Method:      "POST",
 		RelativeURL: targetPath,
-		ClientKey:   ep.OutboundClientKey,
+		ClientKey:   ver.OutboundClientKey,
 		Timestamp:   ts,
 	})
 	if err != nil {
 		return SignedOutboundResponse{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 
-	kv, err := e.accel.getActiveKeyVersion(ctx, conn.ID, apiKey.Environment, store.KeyRoleOutboundRSA)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return SignedOutboundResponse{}, fmt.Errorf("%w: outbound RSA key not provisioned", ErrKeyNotActive)
-		}
-		return SignedOutboundResponse{}, err
+	kv, ok := ver.Key(store.KeyRoleOutboundRSA)
+	if !ok {
+		return SignedOutboundResponse{}, fmt.Errorf("%w: outbound RSA key not provisioned", ErrKeyNotActive)
 	}
 
-	aad := provider.ScopeAADForTenant(conn.TenantID, conn.Alias, apiKey.Environment, store.DirectionOutbound, store.KeyRoleOutboundRSA)
+	aad := provider.ScopeAADForTenant(conn.TenantID, conn.CredentialName, apiKey.Environment, store.DirectionOutbound, store.KeyRoleOutboundRSA)
 	sigBytes, err := e.signRSAMemoized(ctx, kv, aad, sha256.Sum256(sts))
 	if err != nil {
 		return SignedOutboundResponse{}, err
@@ -814,7 +662,7 @@ func (e *Engine) signResolvedB2B(ctx context.Context, apiKey store.AppAPIKeyReco
 		Environment:     apiKey.Environment,
 		Direction:       store.DirectionOutbound,
 		MethodPath:      "POST " + stripQuery(targetPath),
-		KeyVersion:      kv.Version,
+		KeyVersion:      ver.Version,
 		Result:          "OK",
 		ReasonCode:      diagnosis.ReasonOK,
 		LatencyMs:       max(e.now().Sub(start).Milliseconds(), 0),
@@ -824,7 +672,7 @@ func (e *Engine) signResolvedB2B(ctx context.Context, apiKey store.AppAPIKeyReco
 
 	headers := map[string]string{
 		profile.WireRules.Headers.Timestamp:    ts,
-		profile.WireRules.Headers.B2BClientKey: ep.OutboundClientKey,
+		profile.WireRules.Headers.B2BClientKey: ver.OutboundClientKey,
 		profile.WireRules.Headers.Signature:    sigB64,
 		"Content-Type":                         "application/json",
 	}
@@ -844,11 +692,11 @@ func (e *Engine) signResolvedB2B(ctx context.Context, apiKey store.AppAPIKeyReco
 	}
 
 	return SignedOutboundResponse{
-		URL:         ep.OutboundBaseURL + targetPath,
+		URL:         outboundBaseURL(conn, ver, apiKey.Environment) + targetPath,
 		Headers:     headers,
 		Algorithm:   leg.Algorithm,
 		Environment: apiKey.Environment,
-		KeyVersion:  kv.Version,
+		KeyVersion:  ver.Version,
 		RequestID:   reqID,
 	}, nil
 }
@@ -890,7 +738,7 @@ func (e *Engine) SignOutbound(ctx context.Context, rawAPIKey string, req SignOut
 	isB2B := func(legs preset.PresetLegs) bool {
 		return method == "POST" && legs.OutboundB2BToken != nil && matchesAllowedRoute(method, targetPath, legs.OutboundB2BToken.Paths)
 	}
-	ctx, apiKey, conn, ep, profile, err := e.authorizeAndResolve(ctx, rawAPIKey, req.Connection, store.DirectionOutbound, func(legs preset.PresetLegs) string {
+	ctx, apiKey, conn, profile, err := e.authorizeAndResolve(ctx, rawAPIKey, req.Connection, store.DirectionOutbound, func(legs preset.PresetLegs) string {
 		if isB2B(legs) {
 			return "OUTBOUND_SIGN_B2B"
 		}
@@ -898,6 +746,13 @@ func (e *Engine) SignOutbound(ctx context.Context, rawAPIKey string, req SignOut
 	})
 	if err != nil {
 		return SignedOutboundResponse{}, err
+	}
+	ver, ok, err := e.activeVersionCached(ctx, conn.CredentialID, apiKey.Environment, start)
+	if err != nil {
+		return SignedOutboundResponse{}, err
+	}
+	if !ok || ver.OutboundClientKey == "" || outboundBaseURL(conn, ver, apiKey.Environment) == "" {
+		return SignedOutboundResponse{}, fmt.Errorf("%w: credential %q has no outbound %s configuration", ErrKeyNotActive, conn.CredentialName, apiKey.Environment)
 	}
 
 	leg := profile.Legs.OutboundService
@@ -909,7 +764,7 @@ func (e *Engine) SignOutbound(ctx context.Context, rawAPIKey string, req SignOut
 		if req.AccessToken != "" || req.Body != "" || len(req.Headers) != 0 {
 			return SignedOutboundResponse{}, fmt.Errorf("%w: B2B signing only accepts connection, method, path and timestamp", ErrInvalidRequest)
 		}
-		return e.signResolvedB2B(ctx, apiKey, conn, ep, profile, targetPath, req.Timestamp, start)
+		return e.signResolvedB2B(ctx, apiKey, conn, ver, profile, targetPath, req.Timestamp, start)
 	}
 	if leg == nil {
 		return SignedOutboundResponse{}, fmt.Errorf("%w: preset has no outboundService leg", ErrInvalidRequest)
@@ -927,13 +782,13 @@ func (e *Engine) SignOutbound(ctx context.Context, rawAPIKey string, req SignOut
 	if mergedHeaders == nil {
 		mergedHeaders = make(map[string]string)
 	}
-	mergedHeaders[profile.WireRules.Headers.ServicePartnerID] = ep.OutboundPartnerID
+	mergedHeaders[profile.WireRules.Headers.ServicePartnerID] = ver.OutboundPartnerID
 
 	sts, _, err := canonical.BuildStringToSign(profile.CanonicalSpecForLeg(leg), canonical.Input{
 		Method:      method,
 		RelativeURL: targetPath,
 		AccessToken: req.AccessToken,
-		ClientKey:   ep.OutboundClientKey,
+		ClientKey:   ver.OutboundClientKey,
 		Timestamp:   ts,
 		Body:        []byte(req.Body),
 		Headers:     mergedHeaders,
@@ -948,35 +803,29 @@ func (e *Engine) SignOutbound(ctx context.Context, rawAPIKey string, req SignOut
 	)
 	switch leg.Algorithm {
 	case preset.AlgorithmHMACSHA512:
-		kv, keyErr := e.accel.getActiveKeyVersion(ctx, conn.ID, apiKey.Environment, store.KeyRoleOutboundHMAC)
-		if keyErr != nil {
-			if errors.Is(keyErr, store.ErrNotFound) {
-				return SignedOutboundResponse{}, fmt.Errorf("%w: outbound HMAC secret not provisioned", ErrKeyNotActive)
-			}
-			return SignedOutboundResponse{}, keyErr
+		kv, ok := ver.Key(store.KeyRoleOutboundHMAC)
+		if !ok {
+			return SignedOutboundResponse{}, fmt.Errorf("%w: outbound HMAC secret not provisioned", ErrKeyNotActive)
 		}
-		aad := provider.ScopeAADForTenant(conn.TenantID, conn.Alias, apiKey.Environment, store.DirectionOutbound, store.KeyRoleOutboundHMAC)
+		aad := provider.ScopeAADForTenant(conn.TenantID, conn.CredentialName, apiKey.Environment, store.DirectionOutbound, store.KeyRoleOutboundHMAC)
 		sigB64, err = e.vault.SignHMACEnvelopeBase64(ctx, aad, kv.EncryptedEnvelope, sts)
 		if err != nil {
 			return SignedOutboundResponse{}, err
 		}
-		keyVersion = kv.Version
+		keyVersion = ver.Version
 
 	case preset.AlgorithmRSASHA256PKCS1V15:
-		kv, keyErr := e.accel.getActiveKeyVersion(ctx, conn.ID, apiKey.Environment, store.KeyRoleOutboundRSA)
-		if keyErr != nil {
-			if errors.Is(keyErr, store.ErrNotFound) {
-				return SignedOutboundResponse{}, fmt.Errorf("%w: outbound RSA key not provisioned", ErrKeyNotActive)
-			}
-			return SignedOutboundResponse{}, keyErr
+		kv, ok := ver.Key(store.KeyRoleOutboundRSA)
+		if !ok {
+			return SignedOutboundResponse{}, fmt.Errorf("%w: outbound RSA key not provisioned", ErrKeyNotActive)
 		}
-		aad := provider.ScopeAADForTenant(conn.TenantID, conn.Alias, apiKey.Environment, store.DirectionOutbound, store.KeyRoleOutboundRSA)
+		aad := provider.ScopeAADForTenant(conn.TenantID, conn.CredentialName, apiKey.Environment, store.DirectionOutbound, store.KeyRoleOutboundRSA)
 		rawSig, signErr := e.signRSAMemoized(ctx, kv, aad, sha256.Sum256(sts))
 		if signErr != nil {
 			return SignedOutboundResponse{}, signErr
 		}
 		sigB64 = base64.StdEncoding.EncodeToString(rawSig)
-		keyVersion = kv.Version
+		keyVersion = ver.Version
 	default:
 		return SignedOutboundResponse{}, fmt.Errorf("%w: unsupported algorithm %q", ErrInvalidRequest, leg.Algorithm)
 	}
@@ -1003,7 +852,7 @@ func (e *Engine) SignOutbound(ctx context.Context, rawAPIKey string, req SignOut
 		outHeaders = make(map[string]string)
 	}
 	outHeaders[profile.WireRules.Headers.Timestamp] = ts
-	outHeaders[profile.WireRules.Headers.ServicePartnerID] = ep.OutboundPartnerID
+	outHeaders[profile.WireRules.Headers.ServicePartnerID] = ver.OutboundPartnerID
 	outHeaders[profile.WireRules.Headers.Signature] = sigB64
 	if strings.TrimSpace(req.AccessToken) != "" {
 		tok := strings.TrimSpace(req.AccessToken)
@@ -1028,7 +877,7 @@ func (e *Engine) SignOutbound(ctx context.Context, rawAPIKey string, req SignOut
 	}
 
 	return SignedOutboundResponse{
-		URL:         ep.OutboundBaseURL + targetPath,
+		URL:         outboundBaseURL(conn, ver, apiKey.Environment) + targetPath,
 		Headers:     outHeaders,
 		Algorithm:   leg.Algorithm,
 		Environment: apiKey.Environment,
@@ -1065,13 +914,20 @@ type VerifyInboundResponse struct {
 // Outputs: VerifyInboundResponse (`valid: true/false` with `reasonCode`), or auth/scope error.
 func (e *Engine) VerifyInbound(ctx context.Context, rawAPIKey string, req VerifyInboundRequest) (VerifyInboundResponse, error) {
 	start := e.now()
-	ctx, apiKey, conn, ep, profile, err := e.authorizeAndResolve(ctx, rawAPIKey, req.Connection, store.DirectionInbound, func(preset.PresetLegs) string { return "INBOUND_VERIFY" })
+	ctx, apiKey, conn, profile, err := e.authorizeAndResolve(ctx, rawAPIKey, req.Connection, store.DirectionInbound, func(preset.PresetLegs) string { return "INBOUND_VERIFY" })
 	if err != nil {
 		return VerifyInboundResponse{}, err
 	}
 
-	// Expire any elapsed VERIFY_ONLY keys (throttled to at most once per distinct engine clock second).
+	// Expire any elapsed VERIFY_ONLY versions (throttled to at most once per distinct engine clock second).
 	e.accel.maybeExpireVerifyOnlyKeys(ctx, start)
+	versions, err := e.accel.liveVersions(ctx, conn.CredentialID, apiKey.Environment, start)
+	if err != nil {
+		return VerifyInboundResponse{}, err
+	}
+	if len(versions) == 0 {
+		return VerifyInboundResponse{}, fmt.Errorf("%w: credential %q has no %s configuration", ErrKeyNotActive, conn.CredentialName, apiKey.Environment)
+	}
 
 	method := cmp.Or(strings.ToUpper(strings.TrimSpace(req.Method)), "POST")
 	rawPath := strings.TrimSpace(req.Path)
@@ -1129,22 +985,42 @@ func (e *Engine) VerifyInbound(ctx context.Context, rawAPIKey string, req Verify
 		}, nil
 	}
 
+	// Every live version is a candidate, whether or not X-CLIENT-KEY changed between them. On Leg 3 the
+	// header only narrows the candidates to the versions that issued that client key.
 	clientKey := lookupHeader(req.Headers, profile.WireRules.Headers.B2BClientKey)
-	if legName == preset.LegInboundB2BToken && ep.InboundClientKey != "" && clientKey != ep.InboundClientKey {
-		diag := diagnosis.Result{
-			Code: diagnosis.ReasonMissingRequiredField,
-			Hint: fmt.Sprintf("Header %s tidak sesuai dengan Inbound Client Key yang terdaftar pada environment %s.", profile.WireRules.Headers.B2BClientKey, apiKey.Environment),
+	candidates := versions
+	if legName == preset.LegInboundB2BToken {
+		candidates = slices.DeleteFunc(slices.Clone(versions), func(v store.CredentialVersionRecord) bool {
+			return v.InboundClientKey != "" && v.InboundClientKey != clientKey
+		})
+		if len(candidates) == 0 {
+			diag := diagnosis.Result{
+				Code: diagnosis.ReasonMissingRequiredField,
+				Hint: fmt.Sprintf("Header %s tidak sesuai dengan Inbound Client Key yang terdaftar pada environment %s.", profile.WireRules.Headers.B2BClientKey, apiKey.Environment),
+			}
+			_ = e.recordInboundAudit(ctx, apiKey, conn.Alias, action, method, rawPath, 0, diag, start)
+			return VerifyInboundResponse{
+				Valid:         false,
+				ReasonCode:    diag.Code,
+				DiagnosisHint: diag.Hint,
+				Leg:           legName,
+				Algorithm:     leg.Algorithm,
+				Environment:   apiKey.Environment,
+				RequestID:     reqID,
+			}, nil
 		}
-		_ = e.recordInboundAudit(ctx, apiKey, conn.Alias, action, method, rawPath, 0, diag, start)
-		return VerifyInboundResponse{
-			Valid:         false,
-			ReasonCode:    diag.Code,
-			DiagnosisHint: diag.Hint,
-			Leg:           legName,
-			Algorithm:     leg.Algorithm,
-			Environment:   apiKey.Environment,
-			RequestID:     reqID,
-		}, nil
+	}
+
+	keyRole := store.KeyRoleInboundCallbackHMAC
+	if leg.Algorithm == preset.AlgorithmRSASHA256PKCS1V15 {
+		keyRole = store.KeyRoleInboundBankRSAPub
+	}
+	candidates = slices.DeleteFunc(candidates, func(v store.CredentialVersionRecord) bool {
+		_, ok := v.Key(keyRole)
+		return !ok
+	})
+	if len(candidates) == 0 {
+		return VerifyInboundResponse{}, fmt.Errorf("%w: no active inbound %s credential configured", ErrKeyNotActive, keyRole)
 	}
 
 	authHeaderName := cmp.Or(profile.WireRules.Headers.Authorization.Header, "Authorization")
@@ -1152,15 +1028,14 @@ func (e *Engine) VerifyInbound(ctx context.Context, rawAPIKey string, req Verify
 		Method:      method,
 		RelativeURL: rawPath,
 		AccessToken: lookupHeader(req.Headers, authHeaderName),
-		ClientKey:   cmp.Or(clientKey, ep.InboundClientKey),
+		ClientKey:   cmp.Or(clientKey, candidates[0].InboundClientKey),
 		Timestamp:   tsHeader,
 		Body:        []byte(req.Body),
 		Headers:     req.Headers,
 	}
 
 	spec := profile.CanonicalSpecForLeg(leg)
-	sts, _, err := canonical.BuildStringToSign(spec, in)
-	if err != nil {
+	if _, _, err := canonical.BuildStringToSign(spec, in); err != nil {
 		diag := diagnosis.FromValidationError(err, maxSkew)
 		_ = e.recordInboundAudit(ctx, apiKey, conn.Alias, action, method, rawPath, 0, diag, start)
 		return VerifyInboundResponse{
@@ -1174,19 +1049,8 @@ func (e *Engine) VerifyInbound(ctx context.Context, rawAPIKey string, req Verify
 		}, nil
 	}
 
-	keyRole := store.KeyRoleInboundCallbackHMAC
-	if leg.Algorithm == preset.AlgorithmRSASHA256PKCS1V15 {
-		keyRole = store.KeyRoleInboundBankRSAPub
-	}
-	candidates, err := e.accel.listVerifiableKeyVersions(ctx, conn.ID, apiKey.Environment, keyRole, start)
-	if err != nil {
-		return VerifyInboundResponse{}, err
-	}
-	if len(candidates) == 0 {
-		return VerifyInboundResponse{}, fmt.Errorf("%w: no active inbound %s credential configured", ErrKeyNotActive, keyRole)
-	}
-
-	matchedVer, malformedSig, err := e.verifyAgainstCandidates(ctx, conn.TenantID, conn.Alias, apiKey.Environment, leg.Algorithm, candidates, sts, sigHeader)
+	scope := verifyScope{tenantID: conn.TenantID, credential: conn.CredentialName, environment: apiKey.Environment, algorithm: leg.Algorithm, role: keyRole}
+	matchedVer, malformedSig, err := e.verifyAgainstVersions(ctx, scope, candidates, clientKey, spec, in, sigHeader)
 	if err != nil {
 		return VerifyInboundResponse{}, err
 	}
@@ -1241,11 +1105,7 @@ func (e *Engine) VerifyInbound(ctx context.Context, rawAPIKey string, req Verify
 		altSpec.Body.Mode = altBodyMode
 		altIn := in
 		altIn.RelativeURL = altPath
-		altSTS, _, buildErr := canonical.BuildStringToSign(altSpec, altIn)
-		if buildErr != nil {
-			return false
-		}
-		ver, _, verifyErr := e.verifyAgainstCandidates(ctx, conn.TenantID, conn.Alias, apiKey.Environment, leg.Algorithm, candidates, altSTS, sigHeader)
+		ver, _, verifyErr := e.verifyAgainstVersions(ctx, scope, candidates, clientKey, altSpec, altIn, sigHeader)
 		return verifyErr == nil && ver > 0
 	})
 
@@ -1277,17 +1137,17 @@ func (e *Engine) VerifyInbound(ctx context.Context, rawAPIKey string, req Verify
 //
 // Purpose: Centralizes fail-closed authentication, tenant/environment isolation (`snap_test_` vs `snap_live_`), optional host RuntimeHook checks, and pause checks.
 // Inputs: ctx (request context), rawAPIKey (Bearer token), connectionAlias, direction ("OUTBOUND"|"INBOUND"), operation selector for the pinned preset.
-// Outputs: (tenantCtx, AppAPIKeyRecord, ConnectionRecord, PartnerEndpointRecord, parsed BankPreset, error).
+// Outputs: (tenantCtx, AppAPIKeyRecord, ConnectionRecord, parsed BankPreset, error).
 func (e *Engine) authorizeAndResolve(
 	ctx context.Context,
 	rawAPIKey, connectionAlias, direction string, operation func(preset.PresetLegs) string,
-) (context.Context, store.AppAPIKeyRecord, store.ConnectionRecord, store.PartnerEndpointRecord, preset.BankPreset, error) {
+) (context.Context, store.AppAPIKeyRecord, store.ConnectionRecord, preset.BankPreset, error) {
 	trimmedKey := strings.TrimSpace(rawAPIKey)
 	if stripped, ok := strings.CutPrefix(trimmedKey, "Bearer "); ok {
 		trimmedKey = strings.TrimSpace(stripped)
 	}
 	if !strings.HasPrefix(trimmedKey, "snap_test_") && !strings.HasPrefix(trimmedKey, "snap_live_") {
-		return ctx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, ErrUnauthenticated
+		return ctx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, preset.BankPreset{}, ErrUnauthenticated
 	}
 
 	sum := sha256.Sum256([]byte(trimmedKey))
@@ -1295,12 +1155,12 @@ func (e *Engine) authorizeAndResolve(
 	apiKey, err := e.accel.getAppAPIKeyByHash(ctx, hashHex)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return ctx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, ErrUnauthenticated
+			return ctx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, preset.BankPreset{}, ErrUnauthenticated
 		}
-		return ctx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, err
+		return ctx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, preset.BankPreset{}, err
 	}
 	if apiKey.Status != store.StatusActive {
-		return ctx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, ErrUnauthenticated
+		return ctx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, preset.BankPreset{}, ErrUnauthenticated
 	}
 
 	tenantCtx := store.WithTenant(ctx, apiKey.TenantID)
@@ -1308,15 +1168,15 @@ func (e *Engine) authorizeAndResolve(
 	// Enforce prefix-to-environment lock invariant.
 	if (strings.HasPrefix(trimmedKey, "snap_test_") && apiKey.Environment != store.EnvSandbox) ||
 		(strings.HasPrefix(trimmedKey, "snap_live_") && apiKey.Environment != store.EnvProduction) {
-		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, ErrScopeDenied
+		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, preset.BankPreset{}, ErrScopeDenied
 	}
 
 	alias := strings.ToLower(strings.TrimSpace(connectionAlias))
 	if len(apiKey.AllowedConnections) > 0 && !slices.Contains(apiKey.AllowedConnections, alias) {
-		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, ErrScopeDenied
+		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, preset.BankPreset{}, ErrScopeDenied
 	}
 	if len(apiKey.AllowedDirections) > 0 && !slices.Contains(apiKey.AllowedDirections, direction) {
-		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, ErrScopeDenied
+		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, preset.BankPreset{}, ErrScopeDenied
 	}
 
 	conn, err := e.accel.getConnectionByAlias(tenantCtx, alias)
@@ -1338,215 +1198,30 @@ func (e *Engine) authorizeAndResolve(
 			Operation:   operation(profile.Legs),
 			CallerIP:    CallerIPFromContext(ctx),
 		}); hookErr != nil {
-			return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, hookErr
+			return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, preset.BankPreset{}, hookErr
 		}
 	}
 
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, ErrNotAvailable
+			return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, preset.BankPreset{}, ErrNotAvailable
 		}
-		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, err
+		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, preset.BankPreset{}, err
 	}
 	if conn.Status != store.StatusActive {
-		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, fmt.Errorf("%w: connection %q is paused", ErrKeyNotActive, conn.Alias)
+		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, preset.BankPreset{}, fmt.Errorf("%w: connection %q is paused", ErrKeyNotActive, conn.Alias)
 	}
 	if (apiKey.Environment == store.EnvSandbox && conn.SandboxStatus != store.StatusActive) ||
 		(apiKey.Environment == store.EnvProduction && conn.ProdStatus != store.StatusActive) {
-		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, fmt.Errorf("%w: environment %s is not active on %q", ErrKeyNotActive, apiKey.Environment, conn.Alias)
-	}
-
-	ep, err := e.accel.getPartnerEndpoint(tenantCtx, conn.ID, apiKey.Environment)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, ErrKeyNotActive
-		}
-		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, err
+		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, preset.BankPreset{}, fmt.Errorf("%w: environment %s is not active on %q", ErrKeyNotActive, apiKey.Environment, conn.Alias)
 	}
 
 	if presetErr != nil {
-		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, store.PartnerEndpointRecord{}, preset.BankPreset{}, presetErr
+		return tenantCtx, store.AppAPIKeyRecord{}, store.ConnectionRecord{}, preset.BankPreset{}, presetErr
 	}
 
 	e.accel.maybeTouchAppAPIKey(tenantCtx, apiKey.ID, e.now())
-	return tenantCtx, apiKey, conn, ep, profile, nil
-}
-
-// rotateOutboundRSA generates a new KMS-sealed RSA keypair and rotates the outbound_rsa key version in PostgreSQL.
-//
-// Purpose: Internal helper shared by onboarding and 1-Click RSA Key Rotation.
-// Inputs: ctx, conn (ConnectionRecord), environment, bits (2048/3072/4096), grace (VERIFY_ONLY overlap duration).
-// Outputs: Activated store.KeyVersionRecord, or error.
-func (e *Engine) rotateOutboundRSA(
-	ctx context.Context,
-	conn store.ConnectionRecord,
-	environment string,
-	bits int,
-	grace time.Duration,
-) (store.KeyVersionRecord, error) {
-	rec, err := e.prepareRSA(ctx, conn, environment, bits)
-	if err != nil {
-		return store.KeyVersionRecord{}, err
-	}
-	return e.store.RotateKeyVersion(ctx, rec, grace, e.now())
-}
-
-// prepareRSA builds an envelope for either first issuance or rotation.
-//
-// Purpose: Share provider scope and validation without committing a key version.
-// Inputs: Caller context, connection snapshot, environment and RSA parameters.
-// Outputs: Sealed key record or validation/provider error.
-func (e *Engine) prepareRSA(ctx context.Context, conn store.ConnectionRecord, environment string, bits int) (store.KeyVersionRecord, error) {
-	aad := provider.ScopeAADForTenant(conn.TenantID, conn.Alias, environment, store.DirectionOutbound, store.KeyRoleOutboundRSA)
-	created, err := e.vault.CreateRSA(ctx, provider.CreateRSARequest{
-		KeyID:    fmt.Sprintf("%s-%s-rsa", conn.Alias, environment),
-		Bits:     bits,
-		ScopeAAD: aad,
-	})
-	if err != nil {
-		return store.KeyVersionRecord{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
-	}
-	return store.KeyVersionRecord{
-		ConnectionID:      conn.ID,
-		Environment:       environment,
-		KeyRole:           store.KeyRoleOutboundRSA,
-		Provider:          created.Ref.Provider,
-		EncryptedEnvelope: created.EncryptedEnvelope,
-		PublicPEM:         string(created.PublicKeyPEM),
-		FingerprintSHA256: created.FingerprintSHA256,
-	}, nil
-}
-
-// rotateHMACSecret seals a 36B or 64B shared secret inside a scope-bound KMS envelope and rotates its version in SQL.
-//
-// Purpose: Internal helper enforcing preset secretPolicy byte-length rules and zero-readback sealing.
-// Inputs: ctx, conn, environment, direction, keyRole, secretBytes (raw UTF-8 bytes), grace.
-// Outputs: Activated store.KeyVersionRecord, or error.
-func (e *Engine) rotateHMACSecret(
-	ctx context.Context,
-	conn store.ConnectionRecord,
-	environment, direction, keyRole string,
-	secretBytes []byte,
-	grace time.Duration,
-) (store.KeyVersionRecord, error) {
-	rec, err := e.prepareHMAC(ctx, conn, environment, direction, keyRole, secretBytes)
-	if err != nil {
-		return store.KeyVersionRecord{}, err
-	}
-	return e.store.RotateKeyVersion(ctx, rec, grace, e.now())
-}
-
-// prepareHMAC builds an envelope for either first issuance or rotation.
-//
-// Purpose: Share provider scope and validation without committing a key version.
-// Inputs: Caller context, connection snapshot, environment and HMAC parameters.
-// Outputs: Sealed key record or validation/provider error.
-func (e *Engine) prepareHMAC(ctx context.Context, conn store.ConnectionRecord, environment string, direction, keyRole string, secretBytes []byte) (store.KeyVersionRecord, error) {
-	profile, err := preset.ParseYAML([]byte(conn.ProfileYAMLSnapshot))
-	if err != nil {
-		return store.KeyVersionRecord{}, err
-	}
-	if len(profile.WireRules.SecretPolicy.AllowedByteLengths) > 0 &&
-		!slices.Contains(profile.WireRules.SecretPolicy.AllowedByteLengths, len(secretBytes)) {
-		return store.KeyVersionRecord{}, fmt.Errorf(
-			"%w: secret length %d bytes not in preset allowedByteLengths %v",
-			ErrInvalidRequest, len(secretBytes), profile.WireRules.SecretPolicy.AllowedByteLengths,
-		)
-	}
-
-	aad := provider.ScopeAADForTenant(conn.TenantID, conn.Alias, environment, direction, keyRole)
-	prov, err := e.vault.ProvisionHMAC(ctx, provider.ProvisionHMACRequest{
-		KeyID:       fmt.Sprintf("%s-%s-%s", conn.Alias, environment, keyRole),
-		SecretBytes: secretBytes,
-		ScopeAAD:    aad,
-	})
-	if err != nil {
-		return store.KeyVersionRecord{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
-	}
-	return store.KeyVersionRecord{
-		ConnectionID:      conn.ID,
-		Environment:       environment,
-		KeyRole:           keyRole,
-		Provider:          prov.Ref.Provider,
-		EncryptedEnvelope: prov.EncryptedEnvelope,
-	}, nil
-}
-
-// rotateInboundBankPublicKey parses and fingerprints a Bank RSA Public Key PEM and rotates inbound_bank_rsa_pub in SQL.
-//
-// Purpose: Imports peer bank RSA SPKI/PKCS#1 public keys while preserving old public keys during the 24h grace window.
-// Inputs: ctx, conn, environment, pemBytes, grace.
-// Outputs: Activated store.KeyVersionRecord, or ErrInvalidRequest on weak/malformed PEM.
-func (e *Engine) rotateInboundBankPublicKey(
-	ctx context.Context,
-	conn store.ConnectionRecord,
-	environment string,
-	pemBytes []byte,
-	grace time.Duration,
-) (store.KeyVersionRecord, error) {
-	pub, err := snapcrypto.ParsePublicKeyPEM(pemBytes)
-	if err != nil {
-		return store.KeyVersionRecord{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
-	}
-	return e.storeBankKey(ctx, conn.ID, environment, pub, grace)
-}
-
-// Purpose: Persist the normalized bank key and its fingerprint together.
-// Inputs: Request context, connection ID, environment, RSA public key and grace period.
-// Outputs: Activated key record or encoding and storage error.
-func (e *Engine) storeBankKey(ctx context.Context, id, environment string, pub *rsa.PublicKey, grace time.Duration) (store.KeyVersionRecord, error) {
-	normPEM, pemErr := snapcrypto.EncodePublicKeyPEM(pub)
-	fp, fpErr := snapcrypto.PublicKeyFingerprintSHA256(pub)
-	if err := errors.Join(pemErr, fpErr); err != nil {
-		return store.KeyVersionRecord{}, err
-	}
-	return e.store.RotateKeyVersion(ctx, store.KeyVersionRecord{
-		ConnectionID:      id,
-		Environment:       environment,
-		KeyRole:           store.KeyRoleInboundBankRSAPub,
-		Provider:          "x509-spki",
-		PublicPEM:         string(normPEM),
-		FingerprintSHA256: fp,
-	}, grace, e.now())
-}
-
-// verifyAgainstCandidates checks an inbound signature against ACTIVE and unexpired VERIFY_ONLY key versions in order.
-//
-// Purpose: Supports seamless 24h Grace Period verification overlap during bank partner key rotation.
-// Inputs: ctx, tenantID, connectionAlias, environment, algorithm, candidates ([]KeyVersionRecord), sts (canonical bytes), sigB64.
-// Outputs: (matchedVersion int, malformedBase64 bool, err error).
-func (e *Engine) verifyAgainstCandidates(
-	ctx context.Context,
-	tenantID, connectionAlias, environment, algorithm string,
-	candidates []store.KeyVersionRecord,
-	sts []byte,
-	sigB64 string,
-) (int, bool, error) {
-	for _, kv := range candidates {
-		var ok bool
-		var err error
-		switch algorithm {
-		case preset.AlgorithmHMACSHA512:
-			aad := provider.ScopeAADForTenant(tenantID, connectionAlias, environment, store.DirectionInbound, kv.KeyRole)
-			ok, err = e.vault.VerifyHMACEnvelopeBase64(ctx, aad, kv.EncryptedEnvelope, sts, sigB64)
-		case preset.AlgorithmRSASHA256PKCS1V15:
-			pub, parseErr := snapcrypto.ParsePublicKeyPEM([]byte(kv.PublicPEM))
-			if parseErr != nil {
-				return 0, false, parseErr
-			}
-			ok, err = snapcrypto.VerifyRSASHA256Base64(pub, sts, sigB64)
-		}
-		if err != nil {
-			if errors.Is(err, snapcrypto.ErrInvalidSignatureEncoding) {
-				return 0, true, nil
-			}
-			return 0, false, err
-		}
-		if ok {
-			return kv.Version, false, nil
-		}
-	}
-	return 0, false, nil
+	return tenantCtx, apiKey, conn, profile, nil
 }
 
 // recordInboundAudit writes a secret-free (`0 SECRET LOGGED`) inbound verification audit record to PostgreSQL.

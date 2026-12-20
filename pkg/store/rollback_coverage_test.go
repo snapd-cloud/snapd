@@ -24,15 +24,13 @@ func TestRotationFailures(t *testing.T) {
 		t.Fatal("invalid dsn")
 	}
 	s := newCleanStore(t)
-	conn, err := s.CreateConnection(ctx, store.ConnectionRecord{Alias: "rotation"})
+	cred := mustCredential(t, s, ctx, "rotation")
+	conn, err := s.CreateConnection(ctx, store.ConnectionRecord{Alias: "rotation", CredentialID: cred.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := store.KeyVersionRecord{ConnectionID: conn.ID, Environment: "sandbox", KeyRole: store.KeyRoleInboundCallbackHMAC, Provider: "local-vault", EncryptedEnvelope: []byte("sealed")}
-	initial, err := s.RotateKeyVersion(ctx, key, 0, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := store.KeyVersionRecord{KeyRole: store.KeyRoleInboundCallbackHMAC, Provider: "local-vault", EncryptedEnvelope: []byte("sealed")}
+	initial := mustRevise(t, s, ctx, cred.ID, "sandbox", 0, key)
 	exec := func(sql string) {
 		t.Helper()
 		if _, err := s.Pool().Exec(ctx, sql); err != nil {
@@ -41,30 +39,39 @@ func TestRotationFailures(t *testing.T) {
 	}
 	exec("CREATE FUNCTION reject_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'rejected change'; END $$")
 	defer exec("DROP FUNCTION reject_change() CASCADE")
-	for _, event := range []string{"UPDATE ON key_versions", "INSERT ON key_versions", "INSERT ON key_versions DEFERRABLE INITIALLY DEFERRED"} {
-		exec("CREATE CONSTRAINT TRIGGER reject_change AFTER " + event + " FOR EACH ROW EXECUTE FUNCTION reject_change()")
-		_, err = s.RotateKeyVersion(ctx, key, time.Hour, time.Now())
-		exec("DROP TRIGGER reject_change ON key_versions")
+	// A failure at any write step of a rotation leaves the previous version ACTIVE.
+	for _, trigger := range []string{
+		"AFTER INSERT ON key_versions",
+		"AFTER UPDATE ON credential_versions",
+		"AFTER INSERT ON credential_versions",
+		"AFTER INSERT ON credential_versions DEFERRABLE INITIALLY DEFERRED",
+	} {
+		table := strings.Fields(trigger)[3]
+		exec("CREATE CONSTRAINT TRIGGER reject_change " + trigger + " FOR EACH ROW EXECUTE FUNCTION reject_change()")
+		_, _, err = s.ReviseCredential(ctx, store.CredentialRevision{
+			CredentialID: cred.ID, Environment: "sandbox", NewKeys: []store.KeyVersionRecord{key}, Grace: time.Hour, Now: time.Now(),
+			Apply: func(cur store.CredentialVersionRecord, _ bool) (store.CredentialVersionRecord, bool, error) {
+				cur.ChangedComponents = []string{key.KeyRole}
+				return cur, false, nil
+			},
+		})
+		exec("DROP TRIGGER reject_change ON " + table)
 		if err == nil {
-			t.Fatal("expected rotation error")
+			t.Fatalf("expected rotation error for %s", trigger)
 		}
-		active, err := s.GetActiveKeyVersion(ctx, conn.ID, key.Environment, key.KeyRole)
-		if err != nil || active.ID != initial.ID {
-			t.Fatal("rotation lost active key")
+		live, err := s.ListCredentialVersions(ctx, cred.ID, "sandbox", true, time.Now())
+		if err != nil || len(live) != 1 || live[0].ID != initial.ID || live[0].State != store.KeyStateActive {
+			t.Fatalf("rotation lost active version: %+v %v", live, err)
 		}
 	}
-	bad := key
-	bad.ConnectionID = "not-uuid"
-	if _, err = s.RotateKeyVersion(ctx, bad, 0, time.Now()); err == nil {
-		t.Fatal("invalid connection accepted")
+	const bad = "not-uuid"
+	if _, _, err = s.ReviseCredential(ctx, store.CredentialRevision{CredentialID: bad, Environment: "sandbox"}); err == nil {
+		t.Fatal("invalid credential accepted")
 	}
-	if err = s.IssueCredentials(ctx, store.ConnectionRecord{ID: bad.ConnectionID}, "sandbox", "test", nil); err == nil {
-		t.Fatal("orphan credentials")
+	if _, err = s.CreateConnection(ctx, store.ConnectionRecord{Alias: "orphan", CredentialID: bad}); err == nil {
+		t.Fatal("orphan connection")
 	}
-	if _, err = s.UpsertPartnerEndpoint(ctx, store.PartnerEndpointRecord{ConnectionID: bad.ConnectionID}); err == nil {
-		t.Fatal("orphan endpoint")
-	}
-	for _, err := range []error{s.SetConnectionEnvStatus(ctx, bad.ConnectionID, "sandbox", "ACTIVE"), s.RevokeAppAPIKey(ctx, bad.ConnectionID), s.UpdateKeyVersionEnvelope(ctx, bad.ConnectionID, "test", []byte("test"))} {
+	for _, err := range []error{s.SetConnectionEnvStatus(ctx, bad, "sandbox", "ACTIVE"), s.RevokeAppAPIKey(ctx, bad), s.UpdateKeyVersionEnvelope(ctx, bad, "test", []byte("test")), s.SetCredentialConnectionsEnvStatus(ctx, bad, "sandbox", "ACTIVE")} {
 		if err == nil {
 			t.Error("invalid ID accepted")
 		}
@@ -99,6 +106,8 @@ func TestRotationFailures(t *testing.T) {
 	exec("CREATE TABLE malformed.audit_events AS TABLE public.audit_events; UPDATE malformed.audit_events SET actor=NULL")
 	exec("CREATE TABLE malformed.connections AS TABLE public.connections; UPDATE malformed.connections SET bank_name=NULL")
 	exec("CREATE TABLE malformed.key_versions AS TABLE public.key_versions; UPDATE malformed.key_versions SET provider=NULL")
+	exec("CREATE TABLE malformed.credential_versions AS TABLE public.credential_versions; UPDATE malformed.credential_versions SET created_by=NULL")
+	exec("CREATE TABLE malformed.bank_credentials AS TABLE public.bank_credentials; UPDATE malformed.bank_credentials SET bank_name=NULL")
 	exec("CREATE TABLE malformed.bank_presets AS TABLE public.bank_presets; UPDATE malformed.bank_presets SET bank_name=NULL")
 	reader, err := store.NewPostgresStore(ctx, sharedConnString+"&search_path=malformed,public")
 	if err != nil {
@@ -115,8 +124,11 @@ func TestRotationFailures(t *testing.T) {
 	if rows, err := badRows.ListPresets(ctx, preset.ListFilter{}); err == nil || rows != nil || !strings.Contains(err.Error(), "scan") {
 		t.Errorf("ListPresets: %v", err)
 	}
-	if rows, err := badRows.ListVerifiableKeyVersions(ctx, conn.ID, key.Environment, key.KeyRole, time.Now()); err == nil || rows != nil || !strings.Contains(err.Error(), "scan") {
-		t.Errorf("ListVerifiableKeyVersions: %v", err)
+	if rows, err := badRows.ListCredentialVersions(ctx, cred.ID, "sandbox", false, time.Now()); err == nil || rows != nil || !strings.Contains(err.Error(), "scan") {
+		t.Errorf("ListCredentialVersions: %v", err)
+	}
+	if rows, err := badRows.ListCredentials(ctx); err == nil || rows != nil || !strings.Contains(err.Error(), "scan") {
+		t.Errorf("ListCredentials: %v", err)
 	}
 	if rows, err := badRows.ListTenantKeyEnvelopes(ctx, ""); err == nil || rows != nil || !strings.Contains(err.Error(), "scan") {
 		t.Errorf("ListTenantKeyEnvelopes: %v", err)

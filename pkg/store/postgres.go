@@ -96,7 +96,7 @@ func (s *PostgresStore) Ping(ctx context.Context) error {
 // Outputs: nil on success, or error if truncation fails.
 func (s *PostgresStore) ResetForTests(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, `
-		TRUNCATE TABLE audit_events, app_api_keys, key_versions, partner_endpoints, connections, bank_presets CASCADE;
+		TRUNCATE TABLE audit_events, app_api_keys, credential_versions, key_versions, connections, bank_credentials, bank_presets CASCADE;
 	`)
 	return err
 }
@@ -364,34 +364,34 @@ func scanPresetRow(row pgx.Row) (PresetRecord, error) {
 	return rec, nil
 }
 
+// connectionColumns selects a connection joined with its credential name, aliased as c and b.
+const connectionColumns = `c.id, c.tenant_id, c.alias, c.credential_id, b.name, c.bank_slug, c.bank_name, c.payment_method,
+	c.preset_version, c.profile_yaml_snapshot, c.profile_hash_sha256, c.sandbox_status, c.prod_status, c.status,
+	c.anti_replay_window_sec, c.sandbox_base_url, c.production_base_url, c.created_at, c.updated_at`
+
 // CreateConnection persists a new bank connection locking an immutable SHA-256 snapshot of the selected preset YAML.
 //
-// Purpose: Creates dual-environment (sandbox + production) connection slots immune to upstream preset mutations.
-// Inputs: ctx (request context), rec (ConnectionRecord).
+// Purpose: Creates dual-environment (sandbox + production) connection slots bound to a shared bank credential.
+// Inputs: ctx (request context), rec (ConnectionRecord with CredentialID set).
 // Outputs: Persisted ConnectionRecord, or ErrConflict if alias already exists.
 func (s *PostgresStore) CreateConnection(ctx context.Context, rec ConnectionRecord) (ConnectionRecord, error) {
 	id := cmp.Or(rec.ID, uuid.NewV7().String())
 	tenantID := cmp.Or(strings.TrimSpace(rec.TenantID), TenantFromContext(ctx))
-	antiReplay := cmp.Or(rec.AntiReplayWindowSec, 300)
-	graceHours := cmp.Or(rec.RotationGraceHours, 24)
-	sbxStatus := cmp.Or(rec.SandboxStatus, StatusUnconfigured)
-	prodStatus := cmp.Or(rec.ProdStatus, StatusUnconfigured)
-	status := cmp.Or(rec.Status, StatusActive)
-
 	row := s.pool.QueryRow(ctx, `
-		INSERT INTO connections (
-			id, tenant_id, alias, bank_slug, bank_name, payment_method, preset_version,
-			profile_yaml_snapshot, profile_hash_sha256,
-			sandbox_status, prod_status, status, anti_replay_window_sec, rotation_grace_hours
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-		RETURNING id, tenant_id, alias, bank_slug, bank_name, payment_method, preset_version,
-		          profile_yaml_snapshot, profile_hash_sha256,
-		          sandbox_status, prod_status, status, anti_replay_window_sec, rotation_grace_hours,
-		          created_at, updated_at
+		WITH c AS (
+			INSERT INTO connections (
+				id, tenant_id, alias, credential_id, bank_slug, bank_name, payment_method, preset_version,
+				profile_yaml_snapshot, profile_hash_sha256,
+				sandbox_status, prod_status, status, anti_replay_window_sec
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+			RETURNING *
+		)
+		SELECT `+connectionColumns+` FROM c JOIN bank_credentials b ON b.id = c.credential_id
 	`,
-		id, tenantID, rec.Alias, rec.BankSlug, rec.BankName, rec.PaymentMethod, rec.PresetVersion,
+		id, tenantID, rec.Alias, rec.CredentialID, rec.BankSlug, rec.BankName, rec.PaymentMethod, rec.PresetVersion,
 		rec.ProfileYAMLSnapshot, rec.ProfileHashSHA256,
-		sbxStatus, prodStatus, status, antiReplay, graceHours,
+		cmp.Or(rec.SandboxStatus, StatusUnconfigured), cmp.Or(rec.ProdStatus, StatusUnconfigured),
+		cmp.Or(rec.Status, StatusActive), cmp.Or(rec.AntiReplayWindowSec, 300),
 	)
 	return scanConnectionRow(row)
 }
@@ -403,12 +403,9 @@ func (s *PostgresStore) CreateConnection(ctx context.Context, rec ConnectionReco
 // Outputs: ConnectionRecord, or ErrNotFound.
 func (s *PostgresStore) GetConnectionByAlias(ctx context.Context, alias string) (ConnectionRecord, error) {
 	row := s.pool.QueryRow(ctx, `
-		SELECT id, tenant_id, alias, bank_slug, bank_name, payment_method, preset_version,
-		       profile_yaml_snapshot, profile_hash_sha256,
-		       sandbox_status, prod_status, status, anti_replay_window_sec, rotation_grace_hours,
-		       created_at, updated_at
-		FROM connections
-		WHERE tenant_id = $1 AND alias = $2
+		SELECT `+connectionColumns+`
+		FROM connections c JOIN bank_credentials b ON b.id = c.credential_id
+		WHERE c.tenant_id = $1 AND c.alias = $2
 	`, TenantFromContext(ctx), strings.TrimSpace(alias))
 	return scanConnectionRow(row)
 }
@@ -419,15 +416,30 @@ func (s *PostgresStore) GetConnectionByAlias(ctx context.Context, alias string) 
 // Inputs: ctx (request context).
 // Outputs: []ConnectionRecord slice, or error.
 func (s *PostgresStore) ListConnections(ctx context.Context) ([]ConnectionRecord, error) {
+	return s.queryConnections(ctx, `WHERE c.tenant_id = $1`, TenantFromContext(ctx))
+}
+
+// ListConnectionsByCredential returns the connections that share one bank credential.
+//
+// Purpose: Shows rotation impact and activates every service of a bank at once.
+// Inputs: ctx (tenant context), credentialID (UUID).
+// Outputs: Connections ordered by alias, or error.
+func (s *PostgresStore) ListConnectionsByCredential(ctx context.Context, credentialID string) ([]ConnectionRecord, error) {
+	return s.queryConnections(ctx, `WHERE c.tenant_id = $1 AND c.credential_id = $2`, TenantFromContext(ctx), credentialID)
+}
+
+// queryConnections runs a connection SELECT with the given WHERE clause.
+//
+// Purpose: Shares the join and scan between connection listings.
+// Inputs: ctx, where (SQL WHERE clause using c. and b. aliases), args (bind values).
+// Outputs: Connections ordered by alias, or error.
+func (s *PostgresStore) queryConnections(ctx context.Context, where string, args ...any) ([]ConnectionRecord, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, tenant_id, alias, bank_slug, bank_name, payment_method, preset_version,
-		       profile_yaml_snapshot, profile_hash_sha256,
-		       sandbox_status, prod_status, status, anti_replay_window_sec, rotation_grace_hours,
-		       created_at, updated_at
-		FROM connections
-		WHERE tenant_id = $1
-		ORDER BY alias ASC
-	`, TenantFromContext(ctx))
+		SELECT `+connectionColumns+`
+		FROM connections c JOIN bank_credentials b ON b.id = c.credential_id
+		`+where+`
+		ORDER BY c.alias ASC
+	`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -468,16 +480,11 @@ func (s *PostgresStore) UpdateConnectionStatus(ctx context.Context, alias, statu
 // Inputs: ctx (request context), connectionID (UUID), environment ("sandbox"|"production"), status.
 // Outputs: nil on success, or error if environment is invalid or connection is absent.
 func (s *PostgresStore) SetConnectionEnvStatus(ctx context.Context, connectionID, environment, status string) error {
-	var query string
-	switch environment {
-	case EnvSandbox:
-		query = `UPDATE connections SET sandbox_status = $2, updated_at = NOW() WHERE id = $1`
-	case EnvProduction:
-		query = `UPDATE connections SET prod_status = $2, updated_at = NOW() WHERE id = $1`
-	default:
-		return fmt.Errorf("store: invalid environment %q", environment)
+	column, err := envStatusColumn(environment)
+	if err != nil {
+		return err
 	}
-	tag, err := s.pool.Exec(ctx, query, connectionID, status)
+	tag, err := s.pool.Exec(ctx, `UPDATE connections SET `+column+` = $2, updated_at = NOW() WHERE id = $1`, connectionID, status)
 	if err != nil {
 		return mapDBError(err)
 	}
@@ -485,6 +492,61 @@ func (s *PostgresStore) SetConnectionEnvStatus(ctx context.Context, connectionID
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SetCredentialConnectionsEnvStatus sets one environment status on every connection of a credential.
+//
+// Purpose: Activates all services of a bank when its shared Sandbox credential is configured.
+// Inputs: ctx (tenant context), credentialID, environment, status.
+// Outputs: nil on success, or error for an invalid environment.
+func (s *PostgresStore) SetCredentialConnectionsEnvStatus(ctx context.Context, credentialID, environment, status string) error {
+	column, err := envStatusColumn(environment)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `UPDATE connections SET `+column+` = $3, updated_at = NOW() WHERE tenant_id = $1 AND credential_id = $2`,
+		TenantFromContext(ctx), credentialID, status)
+	return mapDBError(err)
+}
+
+// SetConnectionBaseURL stores or clears a connection's own partner base URL for one environment.
+//
+// Purpose: Lets one service of a bank use a different host than the credential's default.
+// Inputs: ctx (tenant context), alias, environment, baseURL ("" inherits the credential's).
+// Outputs: nil, ErrNotFound, or error for an invalid environment.
+func (s *PostgresStore) SetConnectionBaseURL(ctx context.Context, alias, environment, baseURL string) error {
+	column := "sandbox_base_url"
+	switch environment {
+	case EnvSandbox:
+	case EnvProduction:
+		column = "production_base_url"
+	default:
+		return fmt.Errorf("store: invalid environment %q", environment)
+	}
+	tag, err := s.pool.Exec(ctx, `UPDATE connections SET `+column+` = $3, updated_at = NOW() WHERE tenant_id = $1 AND alias = $2`,
+		TenantFromContext(ctx), strings.TrimSpace(alias), baseURL)
+	if err != nil {
+		return mapDBError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// envStatusColumn maps an environment to its connections status column.
+//
+// Purpose: Keeps environment validation in one place for status updates.
+// Inputs: environment ("sandbox"|"production").
+// Outputs: Column name, or error for any other value.
+func envStatusColumn(environment string) (string, error) {
+	switch environment {
+	case EnvSandbox:
+		return "sandbox_status", nil
+	case EnvProduction:
+		return "prod_status", nil
+	}
+	return "", fmt.Errorf("store: invalid environment %q", environment)
 }
 
 // scanConnectionRow decodes a connections query row into a ConnectionRecord.
@@ -495,10 +557,10 @@ func (s *PostgresStore) SetConnectionEnvStatus(ctx context.Context, connectionID
 func scanConnectionRow(row pgx.Row) (ConnectionRecord, error) {
 	var rec ConnectionRecord
 	err := row.Scan(
-		&rec.ID, &rec.TenantID, &rec.Alias, &rec.BankSlug, &rec.BankName, &rec.PaymentMethod, &rec.PresetVersion,
-		&rec.ProfileYAMLSnapshot, &rec.ProfileHashSHA256,
-		&rec.SandboxStatus, &rec.ProdStatus, &rec.Status, &rec.AntiReplayWindowSec, &rec.RotationGraceHours,
-		&rec.CreatedAt, &rec.UpdatedAt,
+		&rec.ID, &rec.TenantID, &rec.Alias, &rec.CredentialID, &rec.CredentialName, &rec.BankSlug, &rec.BankName,
+		&rec.PaymentMethod, &rec.PresetVersion, &rec.ProfileYAMLSnapshot, &rec.ProfileHashSHA256,
+		&rec.SandboxStatus, &rec.ProdStatus, &rec.Status, &rec.AntiReplayWindowSec,
+		&rec.SandboxBaseURL, &rec.ProductionBaseURL, &rec.CreatedAt, &rec.UpdatedAt,
 	)
 	if err != nil {
 		return ConnectionRecord{}, mapDBError(err)
@@ -506,309 +568,26 @@ func scanConnectionRow(row pgx.Row) (ConnectionRecord, error) {
 	return rec, nil
 }
 
-// UpsertPartnerEndpoint saves non-secret partner base URL and client/partner identifiers for one environment slot.
+// ListTenantKeyEnvelopes fetches every sealed key still referenced by an ACTIVE or VERIFY_ONLY credential version.
 //
-// Purpose: Configures Sandbox or Production endpoint metadata independently for zero-code `SNAP_API_KEY` switching.
-// Inputs: ctx (request context), rec (PartnerEndpointRecord).
-// Outputs: Persisted PartnerEndpointRecord, or error.
-func (s *PostgresStore) UpsertPartnerEndpoint(ctx context.Context, rec PartnerEndpointRecord) (PartnerEndpointRecord, error) {
-	id := cmp.Or(rec.ID, uuid.NewV7().String())
-	row := s.pool.QueryRow(ctx, `
-		INSERT INTO partner_endpoints (
-			id, connection_id, environment, outbound_base_url,
-			outbound_client_key, outbound_partner_id, partner_code,
-			inbound_client_key, inbound_partner_id
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE(NULLIF($8::text, ''), $5), $9)
-		ON CONFLICT (connection_id, environment) DO UPDATE SET
-			outbound_base_url = EXCLUDED.outbound_base_url,
-			outbound_client_key = EXCLUDED.outbound_client_key,
-			outbound_partner_id = EXCLUDED.outbound_partner_id,
-			partner_code = EXCLUDED.partner_code,
-			inbound_client_key = COALESCE(NULLIF($8::text, ''), NULLIF(partner_endpoints.inbound_client_key, ''), EXCLUDED.outbound_client_key),
-			inbound_partner_id = EXCLUDED.inbound_partner_id,
-			updated_at = NOW()
-		RETURNING id, connection_id, environment, outbound_base_url,
-		          outbound_client_key, outbound_partner_id, partner_code,
-		          inbound_client_key, inbound_partner_id, updated_at
-	`,
-		id, rec.ConnectionID, rec.Environment, rec.OutboundBaseURL,
-		rec.OutboundClientKey, rec.OutboundPartnerID, rec.PartnerCode,
-		rec.InboundClientKey, rec.InboundPartnerID,
-	)
-
-	var out PartnerEndpointRecord
-	err := row.Scan(
-		&out.ID, &out.ConnectionID, &out.Environment, &out.OutboundBaseURL,
-		&out.OutboundClientKey, &out.OutboundPartnerID, &out.PartnerCode,
-		&out.InboundClientKey, &out.InboundPartnerID, &out.UpdatedAt,
-	)
-	if err != nil {
-		return PartnerEndpointRecord{}, mapDBError(err)
-	}
-	return out, nil
-}
-
-// GetPartnerEndpoint retrieves partner base URL and client/partner headers for (connectionID, environment).
-//
-// Purpose: Resolves Sandbox vs Production partner coordinates automatically based on `snap_test_` vs `snap_live_`.
-// Inputs: ctx (request context), connectionID (UUID), environment ("sandbox"|"production").
-// Outputs: PartnerEndpointRecord, or ErrNotFound.
-func (s *PostgresStore) GetPartnerEndpoint(ctx context.Context, connectionID, environment string) (PartnerEndpointRecord, error) {
-	row := s.pool.QueryRow(ctx, `
-		SELECT id, connection_id, environment, outbound_base_url,
-		       outbound_client_key, outbound_partner_id, partner_code,
-		       inbound_client_key, inbound_partner_id, updated_at
-		FROM partner_endpoints
-		WHERE connection_id = $1 AND environment = $2
-	`, connectionID, environment)
-
-	var out PartnerEndpointRecord
-	err := row.Scan(
-		&out.ID, &out.ConnectionID, &out.Environment, &out.OutboundBaseURL,
-		&out.OutboundClientKey, &out.OutboundPartnerID, &out.PartnerCode,
-		&out.InboundClientKey, &out.InboundPartnerID, &out.UpdatedAt,
-	)
-	if err != nil {
-		return PartnerEndpointRecord{}, mapDBError(err)
-	}
-	return out, nil
-}
-
-// RotateKeyVersion atomically transitions the previous ACTIVE key into VERIFY_ONLY (for graceDuration) and inserts the new ACTIVE version.
-//
-// Purpose: Implements 1-Click Zero-Downtime Key Rotation (`FR-12`) with configurable 24h VERIFY_ONLY grace overlap.
-// Inputs: ctx (request context), rec (new KeyVersionRecord), graceDuration (overlap duration; <=0 retires immediately), now (reference UTC time).
-// Outputs: Newly created ACTIVE KeyVersionRecord with monotonic Version number, or error.
-func (s *PostgresStore) RotateKeyVersion(ctx context.Context, rec KeyVersionRecord, graceDuration time.Duration, now time.Time) (KeyVersionRecord, error) {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return KeyVersionRecord{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// Lock existing key versions for this exact scope to guarantee monotonic version increments.
-	var maxVer int
-	err = tx.QueryRow(ctx, `
-		SELECT COALESCE(MAX(version), 0)
-		FROM key_versions
-		WHERE connection_id = $1 AND environment = $2 AND key_role = $3
-	`, rec.ConnectionID, rec.Environment, rec.KeyRole).Scan(&maxVer)
-	if err != nil {
-		return KeyVersionRecord{}, mapDBError(err)
-	}
-
-	if graceDuration > 0 {
-		verifyUntil := now.UTC().Add(graceDuration)
-		_, err = tx.Exec(ctx, `
-			UPDATE key_versions
-			SET state = $4, verify_until = $5
-			WHERE connection_id = $1 AND environment = $2 AND key_role = $3 AND state = $6
-		`, rec.ConnectionID, rec.Environment, rec.KeyRole, KeyStateVerifyOnly, verifyUntil, KeyStateActive)
-	} else {
-		_, err = tx.Exec(ctx, `
-			UPDATE key_versions
-			SET state = $4, verify_until = NULL
-			WHERE connection_id = $1 AND environment = $2 AND key_role = $3 AND state = $5
-		`, rec.ConnectionID, rec.Environment, rec.KeyRole, KeyStateRetired, KeyStateActive)
-	}
-	if err != nil {
-		return KeyVersionRecord{}, mapDBError(err)
-	}
-
-	out, err := insertKeyVersion(ctx, tx, rec, maxVer+1)
-	if err != nil {
-		return KeyVersionRecord{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return KeyVersionRecord{}, err
-	}
-	return out, nil
-}
-
-// insertKeyVersion inserts an active envelope in the caller's transaction.
-//
-// Purpose: Share the version uniqueness constraint between onboarding and rotation.
-// Inputs: Transaction, sealed record and exact version number.
-// Outputs: Stored metadata or a mapped database error.
-func insertKeyVersion(ctx context.Context, tx pgx.Tx, rec KeyVersionRecord, nextVer int) (KeyVersionRecord, error) {
-	id := cmp.Or(rec.ID, uuid.NewV7().String())
-
-	var out KeyVersionRecord
-	err := tx.QueryRow(ctx, `
-		INSERT INTO key_versions (
-			id, connection_id, environment, key_role, version,
-			provider, encrypted_envelope, public_pem, fingerprint_sha256, state
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		RETURNING id, connection_id, environment, key_role, version,
-		          provider, encrypted_envelope, public_pem, fingerprint_sha256, state, verify_until, created_at
-	`,
-		id, rec.ConnectionID, rec.Environment, rec.KeyRole, nextVer,
-		rec.Provider, rec.EncryptedEnvelope, rec.PublicPEM, rec.FingerprintSHA256, KeyStateActive,
-	).Scan(
-		&out.ID, &out.ConnectionID, &out.Environment, &out.KeyRole, &out.Version,
-		&out.Provider, &out.EncryptedEnvelope, &out.PublicPEM, &out.FingerprintSHA256, &out.State, &out.VerifyUntil, &out.CreatedAt,
-	)
-	if err != nil {
-		return KeyVersionRecord{}, mapDBError(err)
-	}
-
-	return out, nil
-}
-
-// CredentialConflict checks only slots requested for first issuance.
-//
-// Purpose: Avoid expensive provisioning on repeats without reading any key material.
-// Inputs: Tenant-resolved connection ID, environment, identifier flag and requested key roles.
-// Outputs: True for an occupied slot or a database error. IssueCredentials still arbitrates races.
-func (s *PostgresStore) CredentialConflict(ctx context.Context, connectionID, environment string, client bool, roles []string) (bool, error) {
-	var taken bool
-	err := s.pool.QueryRow(ctx, `
-  SELECT ($3::boolean AND EXISTS (
-   SELECT 1 FROM partner_endpoints
-   WHERE connection_id = $1 AND environment = $2 AND inbound_client_key <> ''
-  )) OR EXISTS (
-   SELECT 1 FROM key_versions
-   WHERE connection_id = $1 AND environment = $2 AND key_role = ANY($4::text[])
-  )
- `, connectionID, environment, client, roles).Scan(&taken)
-	return taken, err
-}
-
-// IssueCredentials atomically reserves new credential slots before bank setup.
-//
-// Purpose: Reject any attempt to overwrite a provisioned identifier or key.
-// Inputs: Tenant connection, environment, optional client ID and sealed first versions.
-// Outputs: Commits identifiers, envelopes and audit together or rolls back everything.
-func (s *PostgresStore) IssueCredentials(ctx context.Context, conn ConnectionRecord, environment, client string, keys []KeyVersionRecord) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if client != "" {
-			tag, err := tx.Exec(ctx, `INSERT INTO partner_endpoints
-    (id,connection_id,environment,outbound_base_url,outbound_client_key,outbound_partner_id,inbound_client_key)
-    VALUES ($1,$2,$3,'','','',$4)
-    ON CONFLICT(connection_id,environment) DO UPDATE SET inbound_client_key=EXCLUDED.inbound_client_key,updated_at=NOW()
-    WHERE partner_endpoints.inbound_client_key=''`, uuid.NewV7().String(), conn.ID, environment, client)
-			if err != nil {
-				return mapDBError(err)
-			}
-			if tag.RowsAffected() != 1 {
-				return ErrConflict
-			}
-		}
-		for _, key := range keys {
-			if _, err := insertKeyVersion(ctx, tx, key, 1); err != nil {
-				return err
-			}
-		}
-		_, err := tx.Exec(ctx, `INSERT INTO audit_events
-   (id,tenant_id,occurred_at,actor,action,connection_alias,environment,direction,method_path,result,reason_code,latency_ms)
-   VALUES ($1,$2,NOW(),'admin','CREDENTIALS_GENERATED',$3,$4,'ADMIN','credentials/generate','OK','OK',0)`,
-			uuid.NewV7().String(), TenantFromContext(ctx), conn.Alias, environment)
-		return err
-	})
-}
-
-// GetActiveKeyVersion fetches the single ACTIVE key version for outbound signing or public key export.
-//
-// Purpose: Ensures outbound signing always uses the newest ACTIVE key version and never retired/verify-only keys.
-// Inputs: ctx (request context), connectionID, environment, keyRole.
-// Outputs: KeyVersionRecord, or ErrNotFound if no ACTIVE key exists.
-func (s *PostgresStore) GetActiveKeyVersion(ctx context.Context, connectionID, environment, keyRole string) (KeyVersionRecord, error) {
-	var out KeyVersionRecord
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, connection_id, environment, key_role, version,
-		       provider, encrypted_envelope, public_pem, fingerprint_sha256, state, verify_until, created_at
-		FROM key_versions
-		WHERE connection_id = $1 AND environment = $2 AND key_role = $3 AND state = $4
-		ORDER BY version DESC
-		LIMIT 1
-	`, connectionID, environment, keyRole, KeyStateActive).Scan(
-		&out.ID, &out.ConnectionID, &out.Environment, &out.KeyRole, &out.Version,
-		&out.Provider, &out.EncryptedEnvelope, &out.PublicPEM, &out.FingerprintSHA256, &out.State, &out.VerifyUntil, &out.CreatedAt,
-	)
-	if err != nil {
-		return KeyVersionRecord{}, mapDBError(err)
-	}
-	return out, nil
-}
-
-// ListVerifiableKeyVersions returns the ACTIVE key plus any unexpired VERIFY_ONLY grace-period keys (newest first).
-//
-// Purpose: Enables zero-downtime inbound signature verification while the bank cuts over to rotated credentials.
-// Inputs: ctx (request context), connectionID, environment, keyRole, now (current UTC time).
-// Outputs: Ordered []KeyVersionRecord slice, or error.
-func (s *PostgresStore) ListVerifiableKeyVersions(ctx context.Context, connectionID, environment, keyRole string, now time.Time) ([]KeyVersionRecord, error) {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, connection_id, environment, key_role, version,
-		       provider, encrypted_envelope, public_pem, fingerprint_sha256, state, verify_until, created_at
-		FROM key_versions
-		WHERE connection_id = $1
-		  AND environment = $2
-		  AND key_role = $3
-		  AND (state = 'ACTIVE' OR (state = 'VERIFY_ONLY' AND verify_until > $4))
-		ORDER BY version DESC
-	`, connectionID, environment, keyRole, now.UTC())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []KeyVersionRecord
-	for rows.Next() {
-		var rec KeyVersionRecord
-		if err := rows.Scan(
-			&rec.ID, &rec.ConnectionID, &rec.Environment, &rec.KeyRole, &rec.Version,
-			&rec.Provider, &rec.EncryptedEnvelope, &rec.PublicPEM, &rec.FingerprintSHA256, &rec.State, &rec.VerifyUntil, &rec.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		out = append(out, rec)
-	}
-	return out, rows.Err()
-}
-
-// ExpireVerifyOnlyKeys transitions all VERIFY_ONLY key versions whose verify_until deadline has elapsed to RETIRED.
-//
-// Purpose: Automatically retires old keys after the 24-hour rotation grace period completes.
-// Inputs: ctx (request context), now (current UTC timestamp).
-// Outputs: Count of retired key versions, or error.
-func (s *PostgresStore) ExpireVerifyOnlyKeys(ctx context.Context, now time.Time) (int64, error) {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE key_versions
-		SET state = $1
-		WHERE state = $2 AND verify_until IS NOT NULL AND verify_until <= $3
-	`, KeyStateRetired, KeyStateVerifyOnly, now.UTC())
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
-}
-
-// ListTenantKeyEnvelopes fetches all ACTIVE and VERIFY_ONLY encrypted key envelopes belonging to a specific tenant.
-//
-// Purpose: Supplies exact connection scope metadata for zero-downtime Shared <-> Dedicated KMS envelope re-wrapping.
+// Purpose: Supplies exact credential scope metadata for zero-downtime Shared <-> Dedicated KMS envelope re-wrapping.
 // Inputs: ctx (request context), tenantID (workspace partition ID).
 // Outputs: []TenantKeyEnvelopeRecord slice ordered oldest-first, or error.
 func (s *PostgresStore) ListTenantKeyEnvelopes(ctx context.Context, tenantID string) ([]TenantKeyEnvelopeRecord, error) {
 	cleanTenant := cmp.Or(strings.TrimSpace(tenantID), DefaultTenantID)
 	rows, err := s.pool.Query(ctx, `
-		SELECT kv.id, c.tenant_id, kv.connection_id, c.alias, kv.environment, kv.key_role, kv.version,
-		       kv.provider, kv.encrypted_envelope, kv.state
+		SELECT kv.id, b.tenant_id, kv.credential_id, b.name, kv.environment, kv.key_role, kv.version,
+		       kv.provider, kv.encrypted_envelope
 		FROM key_versions kv
-		JOIN connections c ON c.id = kv.connection_id
-		WHERE c.tenant_id = $1
+		JOIN bank_credentials b ON b.id = kv.credential_id
+		WHERE b.tenant_id = $1
 		  AND kv.encrypted_envelope IS NOT NULL
 		  AND octet_length(kv.encrypted_envelope) > 0
-		  AND kv.state IN ('ACTIVE', 'VERIFY_ONLY')
+		  AND EXISTS (
+		      SELECT 1 FROM credential_versions v
+		      WHERE v.state IN ('ACTIVE', 'VERIFY_ONLY')
+		        AND kv.id IN (v.outbound_rsa_key_id, v.outbound_hmac_key_id, v.inbound_bank_key_id, v.inbound_callback_key_id)
+		  )
 		ORDER BY kv.created_at ASC
 	`, cleanTenant)
 	if err != nil {
@@ -820,8 +599,8 @@ func (s *PostgresStore) ListTenantKeyEnvelopes(ctx context.Context, tenantID str
 	for rows.Next() {
 		var rec TenantKeyEnvelopeRecord
 		if err := rows.Scan(
-			&rec.KeyVersionID, &rec.TenantID, &rec.ConnectionID, &rec.ConnectionAlias,
-			&rec.Environment, &rec.KeyRole, &rec.Version, &rec.Provider, &rec.EncryptedEnvelope, &rec.State,
+			&rec.KeyVersionID, &rec.TenantID, &rec.CredentialID, &rec.ScopeName,
+			&rec.Environment, &rec.KeyRole, &rec.Version, &rec.Provider, &rec.EncryptedEnvelope,
 		); err != nil {
 			return nil, err
 		}

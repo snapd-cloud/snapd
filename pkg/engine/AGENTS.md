@@ -5,7 +5,10 @@ Core headless application service orchestrating:
 - All 4 legs of mutual SNAP BI cryptography (`SignOutbound`, `VerifyInbound`)
 - Automatic zero-code `SNAP_API_KEY` environment resolution (`snap_test_...` → `sandbox`, `snap_live_...` → `production`)
 - Staged 2-phase connection onboarding with immutable `SHA-256` preset YAML snapshots
-- 1-Click Zero-Downtime Key Rotation with configurable **24-Hour `VERIFY_ONLY` Grace Period**
+- Shared bank credentials (`bank_credentials.go`): one credential per bank serves many connections; configure once, rotate any set of components (X-CLIENT-KEY, Client Secret, bank `.pem`, our RSA key, callback secret, partner IDs) into one new version
+- Grace windows resolved as per-rotation value → credential override → host `GraceDefault(env)` → 24 h, capped at 720 h; early retirement (reason required), extension, and per-version usage from the audit log
+- Inbound verification tries every live version newest first, whether or not X-CLIENT-KEY changed, and reports the matched credential version
+- Production activated per connection; optional per-connection base URL override
 - Emergency fail-closed `Pause Integration` and `Revoke Key` controls
 - Multi-version, multi-payment-method bank preset contribution and editing
 

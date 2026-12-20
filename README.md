@@ -192,6 +192,8 @@ SNAP_DATABASE_URL=postgres://... SNAP_KMS_MASTER_KEY=... ./bin/snapd-cli serve
 | `SNAP_PRESETS_DIR` | | `presets/banks` (`/app/presets/banks` in the image) | Bank preset catalog |
 | `SNAP_HTTP_ADDR` | | `:8080` | Listen address |
 | `SNAP_ADMIN_TOKEN` | | | Bearer token for admin routes (always required for credential routes) |
+| `SNAP_ROTATION_GRACE_HOURS_SANDBOX` | | `24` | Default grace window (0-720 h) for Sandbox rotations of credentials without an override |
+| `SNAP_ROTATION_GRACE_HOURS_PRODUCTION` | | `24` | Same for Production |
 
 ¹ Not needed when `SNAP_KMS_PROVIDER=aws-kms`. The standard AWS SDK environment is used instead.
 
@@ -224,7 +226,13 @@ snapd-cli preset edit    --slug ... --payment-method ... --version ... --latest-
 snapd-cli preset verify  [--dir presets/banks] [--from file.yaml]
 snapd-cli preset export  --from file.yaml
 snapd-cli preset seed    [--dir presets/banks]
-snapd-cli credentials generate|get --alias NAME --env sandbox|production
+snapd-cli credentials list | show --credential NAME
+snapd-cli credentials generate|get --credential NAME --env sandbox|production
+snapd-cli credentials rotate   --credential NAME --env ENV --file rotate.json|-
+snapd-cli credentials versions|usage --credential NAME --env ENV [--window-hours 6]
+snapd-cli credentials retire   --credential NAME --env ENV --version N --reason TEXT
+snapd-cli credentials extend   --credential NAME --env ENV --version N --hours H
+snapd-cli credentials grace    --credential NAME --env ENV (--hours H | --default)
 ```
 
 Exit codes: `0` for success, `1` for a runtime or validation error, `2` for a usage error.
@@ -236,8 +244,11 @@ Exit codes: `0` for success, `1` for a runtime or validation error, `2` for a us
 | `POST /v1/sign/outbound` | Sign legs 1 and 2. Returns `{ url, headers }` ready to send to the bank |
 | `POST /v1/verify/inbound` | Verify legs 3 and 4 (bank token requests and callbacks) |
 | `GET /v1/presets`, `GET /v1/presets/{slug}/{paymentMethod}/{version}` | Browse the preset catalog |
-| `POST /v1/connections`, `PUT /v1/connections/{alias}/env/{environment}` | Create a connection and configure sandbox or production |
-| `POST /v1/connections/{alias}/env/{environment}/rotate` | Zero-downtime key rotation |
+| `POST /v1/credentials`, `PUT /v1/credentials/{name}/env/{environment}` | Create a bank credential and configure its sandbox or production keys |
+| `POST /v1/connections` | Create a connection (bank + payment method + preset version) on a credential |
+| `POST /v1/connections/{alias}/env/production/activate` | Turn production on for one connection once the bank approves that service |
+| `POST /v1/credentials/{name}/env/{environment}/rotate` | Rotate any set of components in one new version, with a grace window |
+| `POST /v1/credentials/{name}/env/{environment}/versions/{version}/retire` | End a grace window early |
 | `POST /v1/app-keys` | Issue `snap_test_...` or `snap_live_...` application keys |
 | `GET /healthz` | Liveness |
 
@@ -263,19 +274,36 @@ signed, err := client.SignOutbound(ctx, "nobu-qris", sdk.SignOutboundInput{
 // signed.URL + signed.Headers are ready to send to the bank
 ```
 
+### Bank credentials and connections
+
+A **bank credential** holds the keys for all 4 legs: the bank's X-CLIENT-KEY, Client Secret and `.pem`, plus our RSA key and callback secret. A **connection** is one service (bank + payment method + preset version) and points at one credential, so several services of the same bank share one set of keys:
+
+```bash
+curl -X POST $SNAP_BASE_URL/v1/credentials -d '{"name":"nobu","bankSlug":"nobu"}'
+curl -X POST $SNAP_BASE_URL/v1/connections -d '{"alias":"nobu-qris","bankSlug":"nobu","paymentMethod":"qris-mpm","presetVersion":"1.4.5","credential":"nobu"}'
+curl -X POST $SNAP_BASE_URL/v1/connections -d '{"alias":"nobu-emoney","bankSlug":"nobu","paymentMethod":"emoney-inquiry","presetVersion":"2.4.0","credential":"nobu"}'
+curl -X PUT  $SNAP_BASE_URL/v1/credentials/nobu/env/sandbox -d '{"outboundBaseUrl":"https://sandbox.bank","outboundClientKey":"...","outboundClientSecret":"...","generateOutboundRsa":true}'
+```
+
+(Admin calls need `Authorization: Bearer $SNAP_ADMIN_TOKEN`.) Without `credential`, `POST /v1/connections` creates a credential named after the alias. Configuring Sandbox turns it on for every connection of the credential; Production is turned on per connection with `POST /v1/connections/{alias}/env/production/activate`. A connection can call another host with `PUT /v1/connections/{alias}/env/{environment}/base-url`.
+
+**Rotation.** `POST /v1/credentials/{name}/env/{environment}/rotate` replaces any combination of components (X-CLIENT-KEY, Client Secret, bank `.pem`, our RSA key, callback secret, partner IDs) in one new version. The previous version stays `VERIFY_ONLY` for the grace window: inbound signatures are checked against the new version first, then the old one, whether or not X-CLIENT-KEY changed. Outbound signing uses the new version at once.
+
+**Grace window.** Resolved in this order, capped at 720 hours (30 days): `graceHours` on the rotation request, the credential's override (`PUT /v1/credentials/{name}/env/{environment}/grace-policy`), then the daemon default `SNAP_ROTATION_GRACE_HOURS_SANDBOX` / `SNAP_ROTATION_GRACE_HOURS_PRODUCTION` (default 24). `GET .../usage` shows how many calls still match each version; `POST .../versions/{version}/retire` (reason required) ends a window early and `.../extend` moves it later.
+
 ### Exchanging credentials with a bank
 
-After creating a connection, generate the material you hand to the bank. Set `SNAP_ADMIN_TOKEN`, and set `SNAP_BASE_URL` to the HTTPS snapd origin (default `http://localhost:8080`). Never capture the output in CI logs.
+After creating a credential, generate the material you hand to the bank. Set `SNAP_ADMIN_TOKEN`, and set `SNAP_BASE_URL` to the HTTPS snapd origin (default `http://localhost:8080`). Never capture the output in CI logs.
 
 ```bash
 # Run once and send stdout to your secure handoff process: the callback secret is shown only once.
-snapd-cli credentials generate --alias nobu-qris --env sandbox
+snapd-cli credentials generate --credential nobu --env sandbox
 
 # Later, read only the public metadata (client key, public PEM, fingerprint).
-snapd-cli credentials get --alias nobu-qris --env sandbox
+snapd-cli credentials get --credential nobu --env sandbox
 ```
 
-Use `--client-key=false`, `--client-secret=false` or `--rsa=false` to skip components that already exist. If any requested component already exists, the whole issuance is aborted (`409`). A lost secret can only be replaced by rotation. Repeat this onboarding separately for production.
+Use `--client-key=false`, `--client-secret=false` or `--rsa=false` to skip components that already exist. If any requested component already exists, the whole issuance is aborted (`409`). A lost secret can only be replaced by rotation (`snapd-cli credentials rotate`). Repeat this onboarding separately for production.
 
 ## Performance
 
