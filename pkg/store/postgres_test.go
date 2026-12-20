@@ -245,28 +245,13 @@ func TestConnectionEndpointsKeyRotationGraceAndAudit(t *testing.T) {
 		ProfileYAMLSnapshot: string(rawYAML),
 		ProfileHashSHA256:   hash,
 		AntiReplayWindowSec: 300,
-		RotationGraceHours:  24,
+		CredentialID:        mustCredential(t, st, ctx, "nobu").ID,
 	})
-	if err != nil {
-		t.Fatalf("CreateConnection failed: %v", err)
+	if err != nil || conn.CredentialName != "nobu" {
+		t.Fatalf("CreateConnection failed: %+v err=%v", conn, err)
 	}
 	if _, err := st.CreateConnection(ctx, conn); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("expected ErrConflict on duplicate connection alias, got %v", err)
-	}
-
-	// Upsert sandbox endpoint credentials metadata.
-	ep, err := st.UpsertPartnerEndpoint(ctx, store.PartnerEndpointRecord{
-		ConnectionID:      conn.ID,
-		Environment:       store.EnvSandbox,
-		OutboundBaseURL:   "https://sandbox-api.nobubank.com",
-		OutboundClientKey: "nobu-out-sbx",
-		OutboundPartnerID: "partner-0071",
-		PartnerCode:       "0071",
-		InboundClientKey:  "pjp-in-sbx",
-		InboundPartnerID:  "pjp-partner-sbx",
-	})
-	if err != nil || ep.OutboundPartnerID != "partner-0071" {
-		t.Fatalf("UpsertPartnerEndpoint failed: %+v err=%v", ep, err)
 	}
 	if err := st.SetConnectionEnvStatus(ctx, conn.ID, store.EnvSandbox, store.StatusActive); err != nil {
 		t.Fatalf("SetConnectionEnvStatus sandbox failed: %v", err)
@@ -274,56 +259,7 @@ func TestConnectionEndpointsKeyRotationGraceAndAudit(t *testing.T) {
 	if err := st.SetConnectionEnvStatus(ctx, conn.ID, store.EnvProduction, store.StatusActive); err != nil {
 		t.Fatalf("SetConnectionEnvStatus prod failed: %v", err)
 	}
-
-	gotEP, err := st.GetPartnerEndpoint(ctx, conn.ID, store.EnvSandbox)
-	if err != nil || gotEP.OutboundBaseURL != "https://sandbox-api.nobubank.com" {
-		t.Fatalf("GetPartnerEndpoint failed: %+v err=%v", gotEP, err)
-	}
-
-	// Rotate key v1 -> v2 with 24h Grace Period!
 	now := time.Now().UTC()
-	kv1, err := st.RotateKeyVersion(ctx, store.KeyVersionRecord{
-		ConnectionID:      conn.ID,
-		Environment:       store.EnvSandbox,
-		KeyRole:           store.KeyRoleInboundCallbackHMAC,
-		Provider:          "local-vault",
-		EncryptedEnvelope: []byte(`{"v":1}`),
-	}, 24*time.Hour, now)
-	if err != nil || kv1.Version != 1 || kv1.State != store.KeyStateActive {
-		t.Fatalf("RotateKeyVersion v1 failed: %+v err=%v", kv1, err)
-	}
-
-	kv2, err := st.RotateKeyVersion(ctx, store.KeyVersionRecord{
-		ConnectionID:      conn.ID,
-		Environment:       store.EnvSandbox,
-		KeyRole:           store.KeyRoleInboundCallbackHMAC,
-		Provider:          "local-vault",
-		EncryptedEnvelope: []byte(`{"v":2}`),
-	}, 24*time.Hour, now)
-	if err != nil || kv2.Version != 2 || kv2.State != store.KeyStateActive {
-		t.Fatalf("RotateKeyVersion v2 failed: %+v err=%v", kv2, err)
-	}
-
-	active, err := st.GetActiveKeyVersion(ctx, conn.ID, store.EnvSandbox, store.KeyRoleInboundCallbackHMAC)
-	if err != nil || active.Version != 2 {
-		t.Fatalf("expected active version 2, got %+v err=%v", active, err)
-	}
-
-	// During 24h grace period, ListVerifiableKeyVersions returns BOTH v2 (ACTIVE) and v1 (VERIFY_ONLY)!
-	verifiable, err := st.ListVerifiableKeyVersions(ctx, conn.ID, store.EnvSandbox, store.KeyRoleInboundCallbackHMAC, now.Add(2*time.Hour))
-	if err != nil || len(verifiable) != 2 || verifiable[0].Version != 2 || verifiable[1].Version != 1 || verifiable[1].State != store.KeyStateVerifyOnly {
-		t.Fatalf("expected [v2 ACTIVE, v1 VERIFY_ONLY], got %+v err=%v", verifiable, err)
-	}
-
-	// After 25h, ExpireVerifyOnlyKeys retires v1 and ListVerifiableKeyVersions returns ONLY v2!
-	retiredCount, err := st.ExpireVerifyOnlyKeys(ctx, now.Add(25*time.Hour))
-	if err != nil || retiredCount != 1 {
-		t.Fatalf("expected 1 retired key version, got %d err=%v", retiredCount, err)
-	}
-	verifiableAfter, err := st.ListVerifiableKeyVersions(ctx, conn.ID, store.EnvSandbox, store.KeyRoleInboundCallbackHMAC, now.Add(25*time.Hour))
-	if err != nil || len(verifiableAfter) != 1 || verifiableAfter[0].Version != 2 {
-		t.Fatalf("expected only v2 after grace expiration, got %+v err=%v", verifiableAfter, err)
-	}
 
 	// Pause connection emergency freeze test.
 	if err := st.UpdateConnectionStatus(ctx, "nobu-qris", store.StatusPaused); err != nil {
@@ -435,51 +371,18 @@ func TestPostgresStoreNegativeAndZeroGraceBranches(t *testing.T) {
 	if err := st.SetConnectionEnvStatus(ctx, missingUUID, store.EnvSandbox, store.StatusActive); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound on SetConnectionEnvStatus missing ID, got %v", err)
 	}
-	if _, err := st.GetPartnerEndpoint(ctx, missingUUID, store.EnvSandbox); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("expected ErrNotFound on GetPartnerEndpoint, got %v", err)
-	}
-	if _, err := st.GetActiveKeyVersion(ctx, missingUUID, store.EnvSandbox, store.KeyRoleOutboundRSA); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("expected ErrNotFound on GetActiveKeyVersion, got %v", err)
-	}
 	if _, err := st.GetAppAPIKeyByHash(ctx, "deadbeef"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound on GetAppAPIKeyByHash, got %v", err)
 	}
 
-	// Zero-grace RotateKeyVersion immediately retires old ACTIVE version instead of VERIFY_ONLY!
-	conn, err := st.CreateConnection(ctx, store.ConnectionRecord{
-		Alias:               "zero-grace-conn",
-		BankSlug:            "bca",
-		BankName:            "BCA",
-		PaymentMethod:       "qris-mpm",
-		PresetVersion:       "2.0.0",
-		ProfileYAMLSnapshot: "apiVersion: snapd.cloud/v1",
-		ProfileHashSHA256:   "1234",
-	})
-	if err != nil {
-		t.Fatalf("CreateConnection failed: %v", err)
+	if _, err := st.GetCredentialVersion(ctx, missingUUID, store.EnvSandbox, 1); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on GetCredentialVersion, got %v", err)
 	}
-	if _, err := st.RotateKeyVersion(ctx, store.KeyVersionRecord{
-		ConnectionID: conn.ID,
-		Environment:  store.EnvSandbox,
-		KeyRole:      store.KeyRoleOutboundHMAC,
-		Provider:     "local-vault",
-	}, 0, time.Time{}); err != nil {
-		t.Fatalf("RotateKeyVersion v1 failed: %v", err)
+	if _, err := st.GetCredentialByName(ctx, "missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on GetCredentialByName, got %v", err)
 	}
-	if _, err := st.RotateKeyVersion(ctx, store.KeyVersionRecord{
-		ConnectionID: conn.ID,
-		Environment:  store.EnvSandbox,
-		KeyRole:      store.KeyRoleOutboundHMAC,
-		Provider:     "local-vault",
-	}, 0, time.Time{}); err != nil {
-		t.Fatalf("RotateKeyVersion v2 with 0 grace failed: %v", err)
-	}
-	verifiable, err := st.ListVerifiableKeyVersions(ctx, conn.ID, store.EnvSandbox, store.KeyRoleOutboundHMAC, time.Time{})
-	if err != nil || len(verifiable) != 1 || verifiable[0].Version != 2 {
-		t.Fatalf("expected only v2 ACTIVE when rotated with 0 grace, got %+v err=%v", verifiable, err)
-	}
-	if _, err := st.ExpireVerifyOnlyKeys(ctx, time.Time{}); err != nil {
-		t.Fatalf("ExpireVerifyOnlyKeys zero time failed: %v", err)
+	if _, err := st.CreateConnection(ctx, store.ConnectionRecord{Alias: "orphan", CredentialID: missingUUID}); err == nil {
+		t.Fatal("expected error creating a connection without an existing credential")
 	}
 }
 
@@ -587,14 +490,21 @@ func TestPostgresStoreClosedPoolErrorsAndAutoLastChanged(t *testing.T) {
 	if _, err := st.ListAuditEvents(ctx, "", 10); err == nil {
 		t.Fatal("expected ListAuditEvents error on closed pool")
 	}
-	if _, err := st.ListVerifiableKeyVersions(ctx, "00000000-0000-0000-0000-000000000000", store.EnvSandbox, store.KeyRoleOutboundRSA, time.Time{}); err == nil {
-		t.Fatal("expected ListVerifiableKeyVersions error on closed pool")
+	const missing = "00000000-0000-0000-0000-000000000000"
+	if _, err := st.ListCredentialVersions(ctx, missing, store.EnvSandbox, true, time.Time{}); err == nil {
+		t.Fatal("expected ListCredentialVersions error on closed pool")
 	}
-	if _, err := st.RotateKeyVersion(ctx, store.KeyVersionRecord{}, time.Hour, time.Time{}); err == nil {
-		t.Fatal("expected RotateKeyVersion error on closed pool")
+	if _, _, err := st.ReviseCredential(ctx, store.CredentialRevision{CredentialID: missing}); err == nil {
+		t.Fatal("expected ReviseCredential error on closed pool")
 	}
-	if _, err := st.ExpireVerifyOnlyKeys(ctx, time.Time{}); err == nil {
-		t.Fatal("expected ExpireVerifyOnlyKeys error on closed pool")
+	if _, err := st.ExpireVerifyOnlyVersions(ctx, time.Time{}); err == nil {
+		t.Fatal("expected ExpireVerifyOnlyVersions error on closed pool")
+	}
+	if _, err := st.ListCredentials(ctx); err == nil {
+		t.Fatal("expected ListCredentials error on closed pool")
+	}
+	if _, err := st.CredentialUsage(ctx, missing, store.EnvSandbox, time.Time{}); err == nil {
+		t.Fatal("expected CredentialUsage error on closed pool")
 	}
 }
 
@@ -631,24 +541,21 @@ func TestPostgresStoreTenantKeyEnvelopeRewrapAndAuditBatch(t *testing.T) {
 		PresetVersion:       createdPreset.Version,
 		ProfileYAMLSnapshot: createdPreset.SchemaYAML,
 		ProfileHashSHA256:   createdPreset.SchemaHash,
+		CredentialID:        mustCredential(t, st, tenantCtx, "rewrap-bank").ID,
 	})
 	if err != nil {
 		t.Fatalf("CreateConnection failed: %v", err)
 	}
 
-	kv, err := st.RotateKeyVersion(tenantCtx, store.KeyVersionRecord{
-		ConnectionID:      conn.ID,
-		Environment:       store.EnvSandbox,
+	ver := mustRevise(t, st, tenantCtx, conn.CredentialID, store.EnvSandbox, 0, store.KeyVersionRecord{
 		KeyRole:           store.KeyRoleOutboundHMAC,
 		Provider:          "local-vault",
 		EncryptedEnvelope: []byte(`{"version":1,"kekId":"shared-kek"}`),
-	}, time.Hour, time.Now().UTC())
-	if err != nil {
-		t.Fatalf("RotateKeyVersion failed: %v", err)
-	}
+	})
+	kv := ver.Keys[store.KeyRoleOutboundHMAC]
 
 	envelopes, err := st.ListTenantKeyEnvelopes(tenantCtx, "ws-rewrap-test")
-	if err != nil || len(envelopes) != 1 || envelopes[0].ConnectionAlias != "rewrap-qris" {
+	if err != nil || len(envelopes) != 1 || envelopes[0].ScopeName != "rewrap-bank" || envelopes[0].CredentialID != conn.CredentialID {
 		t.Fatalf("ListTenantKeyEnvelopes unexpected result: %+v err=%v", envelopes, err)
 	}
 
@@ -662,9 +569,10 @@ func TestPostgresStoreTenantKeyEnvelopeRewrapAndAuditBatch(t *testing.T) {
 		t.Fatalf("expected ErrNotFound for unknown key version ID, got %v", err)
 	}
 
-	updated, err := st.GetActiveKeyVersion(tenantCtx, conn.ID, store.EnvSandbox, store.KeyRoleOutboundHMAC)
+	reread, err := st.GetCredentialVersion(tenantCtx, conn.CredentialID, store.EnvSandbox, ver.Version)
+	updated := reread.Keys[store.KeyRoleOutboundHMAC]
 	if err != nil || updated.Provider != "aws-kms" || string(updated.EncryptedEnvelope) != `{"version":2,"kekId":"cmk-ded-01"}` {
-		t.Fatalf("GetActiveKeyVersion post-rewrap mismatch: %+v err=%v", updated, err)
+		t.Fatalf("credential version post-rewrap mismatch: %+v err=%v", updated, err)
 	}
 
 	// Empty batch is a safe no-op; populated batch persists all events in one round-trip.
@@ -680,72 +588,5 @@ func TestPostgresStoreTenantKeyEnvelopeRewrapAndAuditBatch(t *testing.T) {
 	events, err := st.ListAuditEvents(tenantCtx, "rewrap-qris", 10)
 	if err != nil || len(events) != 2 {
 		t.Fatalf("expected 2 batch-inserted audit events, got %d err=%v", len(events), err)
-	}
-}
-
-// TestConcurrentCredentialIssuance proves first-writer protection and rollback.
-//
-// Purpose: Keep partial or repeated handoffs out of partner metadata and audit.
-// Inputs: Fresh PostgreSQL connection and simulated sealed key records.
-// Outputs: Exactly one successful concurrent issuer and one matching audit event.
-func TestConcurrentCredentialIssuance(t *testing.T) {
-	st := newCleanStore(t)
-	ctx := t.Context()
-	conn, err := st.CreateConnection(ctx, store.ConnectionRecord{Alias: "partner"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	key := store.KeyVersionRecord{ConnectionID: conn.ID, Environment: "sandbox", KeyRole: store.KeyRoleInboundCallbackHMAC, Provider: "local-vault", EncryptedEnvelope: []byte("sealed")}
-	if err := st.IssueCredentials(ctx, conn, "sandbox", "rollback", []store.KeyVersionRecord{key, key}); !errors.Is(err, store.ErrConflict) {
-		t.Fatal("expected duplicate role conflict")
-	}
-	if _, err := st.GetPartnerEndpoint(ctx, conn.ID, "sandbox"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatal("partial endpoint")
-	}
-	if _, err := st.GetActiveKeyVersion(ctx, conn.ID, "sandbox", key.KeyRole); !errors.Is(err, store.ErrNotFound) {
-		t.Fatal("partial envelope")
-	}
-	if taken, err := st.CredentialConflict(ctx, conn.ID, "sandbox", true, []string{key.KeyRole}); err != nil || taken {
-		t.Fatal("rollback blocked issuance")
-	}
-	results := make(chan error, 4)
-	for range cap(results) {
-		go func() {
-			results <- st.IssueCredentials(ctx, conn, "sandbox", "partner-id", []store.KeyVersionRecord{key})
-		}()
-	}
-	accepted := 0
-	for range cap(results) {
-		if err := <-results; err == nil {
-			accepted++
-		} else if !errors.Is(err, store.ErrConflict) {
-			t.Error(err)
-		}
-	}
-	for _, tt := range []struct {
-		env    string
-		client bool
-		roles  []string
-		want   bool
-	}{
-		{"sandbox", true, nil, true},
-		{"sandbox", false, []string{key.KeyRole}, true},
-		{"sandbox", false, []string{store.KeyRoleOutboundRSA}, false},
-		{"production", true, []string{key.KeyRole}, false},
-	} {
-		if taken, err := st.CredentialConflict(ctx, conn.ID, tt.env, tt.client, tt.roles); err != nil || taken != tt.want {
-			t.Fatalf("conflict=%t want=%t err=%v", taken, tt.want, err)
-		}
-	}
-	events, err := st.ListAuditEvents(ctx, conn.Alias, 10)
-	if err != nil || accepted != 1 || len(events) != 1 || events[0].Action != "CREDENTIALS_GENERATED" {
-		t.Fatal("non-atomic generation")
-	}
-	saved, err := st.GetActiveKeyVersion(ctx, conn.ID, "sandbox", key.KeyRole)
-	if err != nil || saved.Version != 1 || string(saved.EncryptedEnvelope) != "sealed" {
-		t.Fatal("wrong key version")
-	}
-	if _, err := st.GetPartnerEndpoint(ctx, conn.ID, "production"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatal("environment leak")
 	}
 }

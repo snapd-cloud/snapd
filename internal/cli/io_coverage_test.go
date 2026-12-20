@@ -62,7 +62,7 @@ func TestCommandFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst.Close()
-	if Run([]string{"credentials", "get", "--alias", "test", "--env", "sandbox"}, dst, io.Discard) != 1 {
+	if Run([]string{"credentials", "get", "--credential", "test", "--env", "sandbox"}, dst, io.Discard) != 1 {
 		t.Fatal("closed output accepted")
 	}
 	if sendCredentialRequest(nil, "test", io.ErrUnexpectedEOF, 200, dst, io.Discard) != 1 {

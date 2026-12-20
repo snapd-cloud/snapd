@@ -39,8 +39,8 @@ const (
 	KeyStateVerifyOnly = "VERIFY_ONLY"
 	// KeyStateRetired indicates an expired grace-period key version rejected by runtime operations.
 	KeyStateRetired = "RETIRED"
-	// KeyStateRevoked indicates an emergency-revoked key version immediately rejected by all runtime operations.
-	KeyStateRevoked = "REVOKED"
+	// MaxGraceHours caps every rotation grace window (30 days).
+	MaxGraceHours = 720
 
 	// StatusActive marks an active connection, environment slot, or App API Key.
 	StatusActive = "ACTIVE"
@@ -51,6 +51,9 @@ const (
 	// StatusRevoked marks a permanently revoked App API Key (`fail-closed`).
 	StatusRevoked = "REVOKED"
 )
+
+// KeyRoles lists the four SNAP key roles in a stable order.
+var KeyRoles = []string{KeyRoleOutboundRSA, KeyRoleOutboundHMAC, KeyRoleInboundBankRSAPub, KeyRoleInboundCallbackHMAC}
 
 var (
 	// ErrNotFound indicates a requested record does not exist in PostgreSQL.
@@ -111,11 +114,14 @@ type PresetRecord struct {
 	UpdatedAt            time.Time `json:"updatedAt"`
 }
 
-// ConnectionRecord represents a bank connection (e.g. alias "nobu-qris") holding an immutable preset snapshot and dual env slots.
+// ConnectionRecord represents a bank connection (e.g. alias "nobu-qris"): one bank, one payment method and one preset
+// version, holding an immutable preset snapshot and pointing at the shared bank credential that signs for it.
 type ConnectionRecord struct {
 	ID                  string    `json:"id"`
 	TenantID            string    `json:"tenantId,omitempty"`
 	Alias               string    `json:"alias"`
+	CredentialID        string    `json:"credentialId"`
+	CredentialName      string    `json:"credential"`
 	BankSlug            string    `json:"bankSlug"`
 	BankName            string    `json:"bankName"`
 	PaymentMethod       string    `json:"paymentMethod"`
@@ -126,53 +132,170 @@ type ConnectionRecord struct {
 	ProdStatus          string    `json:"prodStatus"`
 	Status              string    `json:"status"`
 	AntiReplayWindowSec int       `json:"antiReplayWindowSec"`
-	RotationGraceHours  int       `json:"rotationGraceHours"`
+	SandboxBaseURL      string    `json:"sandboxBaseUrl,omitempty"`
+	ProductionBaseURL   string    `json:"productionBaseUrl,omitempty"`
 	CreatedAt           time.Time `json:"createdAt"`
 	UpdatedAt           time.Time `json:"updatedAt"`
 }
 
-// PartnerEndpointRecord stores non-secret partner endpoint coordinates per (connection, environment).
-type PartnerEndpointRecord struct {
-	ID                string    `json:"id"`
-	ConnectionID      string    `json:"connectionId"`
-	Environment       string    `json:"environment"`
-	OutboundBaseURL   string    `json:"outboundBaseUrl"`
-	OutboundClientKey string    `json:"outboundClientKey"`
-	OutboundPartnerID string    `json:"outboundPartnerId"`
-	PartnerCode       string    `json:"partnerCode,omitempty"`
-	InboundClientKey  string    `json:"inboundClientKey"`
-	InboundPartnerID  string    `json:"inboundPartnerId,omitempty"`
-	UpdatedAt         time.Time `json:"updatedAt"`
+// BaseURLOverride returns the connection's own partner base URL for environment, or "" to inherit the credential's.
+//
+// Purpose: Lets one service of a bank call a different host while sharing the bank's keys.
+// Inputs: environment ("sandbox"|"production").
+// Outputs: Override URL or empty string.
+func (c ConnectionRecord) BaseURLOverride(environment string) string {
+	if environment == EnvProduction {
+		return c.ProductionBaseURL
+	}
+	return c.SandboxBaseURL
 }
 
-// KeyVersionRecord stores a KMS-wrapped envelope or peer public PEM version with rotation grace metadata.
+// BankCredentialRecord is one bank's set of 4-leg credentials, shared by every connection that points at it.
+type BankCredentialRecord struct {
+	ID                   string    `json:"id"`
+	TenantID             string    `json:"tenantId,omitempty"`
+	Name                 string    `json:"name"`
+	BankSlug             string    `json:"bankSlug"`
+	BankName             string    `json:"bankName"`
+	Description          string    `json:"description,omitempty"`
+	SandboxGraceHours    *int      `json:"sandboxGraceHours"`
+	ProductionGraceHours *int      `json:"productionGraceHours"`
+	CreatedAt            time.Time `json:"createdAt"`
+	UpdatedAt            time.Time `json:"updatedAt"`
+}
+
+// GraceOverride returns the credential's rotation grace override for environment.
+//
+// Purpose: Resolves the per-integration override before falling back to the workspace default.
+// Inputs: environment ("sandbox"|"production").
+// Outputs: Hours, or nil when the credential follows the default.
+func (c BankCredentialRecord) GraceOverride(environment string) *int {
+	if environment == EnvProduction {
+		return c.ProductionGraceHours
+	}
+	return c.SandboxGraceHours
+}
+
+// CredentialVersionRecord is one immutable bundle of a credential environment: identifiers plus one key per role.
+// Rotating any component writes a new version; the previous one stays VERIFY_ONLY until VerifyUntil.
+type CredentialVersionRecord struct {
+	ID                   string                      `json:"id"`
+	CredentialID         string                      `json:"credentialId"`
+	Environment          string                      `json:"environment"`
+	Version              int                         `json:"version"`
+	State                string                      `json:"state"`
+	OutboundBaseURL      string                      `json:"outboundBaseUrl"`
+	OutboundClientKey    string                      `json:"outboundClientKey"`
+	OutboundPartnerID    string                      `json:"outboundPartnerId"`
+	PartnerCode          string                      `json:"partnerCode,omitempty"`
+	InboundClientKey     string                      `json:"inboundClientKey"`
+	InboundPartnerID     string                      `json:"inboundPartnerId,omitempty"`
+	OutboundRSAKeyID     string                      `json:"-"`
+	OutboundHMACKeyID    string                      `json:"-"`
+	InboundBankKeyID     string                      `json:"-"`
+	InboundCallbackKeyID string                      `json:"-"`
+	Keys                 map[string]KeyVersionRecord `json:"keys"`
+	ChangedComponents    []string                    `json:"changedComponents"`
+	CreatedBy            string                      `json:"createdBy,omitempty"`
+	CreatedAt            time.Time                   `json:"createdAt"`
+	SupersededAt         *time.Time                  `json:"supersededAt,omitzero"`
+	VerifyUntil          *time.Time                  `json:"verifyUntil,omitzero"`
+	RetiredAt            *time.Time                  `json:"retiredAt,omitzero"`
+	RetiredBy            string                      `json:"retiredBy,omitempty"`
+	RetireReason         string                      `json:"retireReason,omitempty"`
+}
+
+// KeyID returns the key_versions id this version uses for role, or "" when the slot is empty.
+//
+// Purpose: Maps the four SNAP key roles onto the version's key columns.
+// Inputs: role (one of the KeyRole* constants).
+// Outputs: Key id or empty string.
+func (v CredentialVersionRecord) KeyID(role string) string {
+	switch role {
+	case KeyRoleOutboundRSA:
+		return v.OutboundRSAKeyID
+	case KeyRoleOutboundHMAC:
+		return v.OutboundHMACKeyID
+	case KeyRoleInboundBankRSAPub:
+		return v.InboundBankKeyID
+	case KeyRoleInboundCallbackHMAC:
+		return v.InboundCallbackKeyID
+	}
+	return ""
+}
+
+// SetKeyID points role at keyID on this version.
+//
+// Purpose: Lets rotation replace exactly the roles that changed.
+// Inputs: role (KeyRole* constant), keyID (key_versions id).
+// Outputs: None; unknown roles are ignored.
+func (v *CredentialVersionRecord) SetKeyID(role, keyID string) {
+	switch role {
+	case KeyRoleOutboundRSA:
+		v.OutboundRSAKeyID = keyID
+	case KeyRoleOutboundHMAC:
+		v.OutboundHMACKeyID = keyID
+	case KeyRoleInboundBankRSAPub:
+		v.InboundBankKeyID = keyID
+	case KeyRoleInboundCallbackHMAC:
+		v.InboundCallbackKeyID = keyID
+	}
+}
+
+// Key returns the loaded key material for role.
+//
+// Purpose: Gives runtime signing and verification the key of this exact version.
+// Inputs: role (KeyRole* constant).
+// Outputs: (KeyVersionRecord, true) when the slot is filled.
+func (v CredentialVersionRecord) Key(role string) (KeyVersionRecord, bool) {
+	kv, ok := v.Keys[role]
+	return kv, ok && kv.ID != ""
+}
+
+// Live reports whether the version is still accepted at refNow (ACTIVE, or VERIFY_ONLY before VerifyUntil).
+//
+// Purpose: Applies the grace deadline in memory so cached versions expire exactly on time.
+// Inputs: refNow (engine clock).
+// Outputs: true while the version may verify inbound requests.
+func (v CredentialVersionRecord) Live(refNow time.Time) bool {
+	return v.State == KeyStateActive ||
+		(v.State == KeyStateVerifyOnly && v.VerifyUntil != nil && v.VerifyUntil.After(refNow.UTC()))
+}
+
+// KeyVersionRecord stores one KMS-wrapped envelope or peer public PEM. Its lifecycle lives on the credential
+// versions that reference it.
 type KeyVersionRecord struct {
-	ID                string     `json:"id"`
-	ConnectionID      string     `json:"connectionId"`
-	Environment       string     `json:"environment"`
-	KeyRole           string     `json:"keyRole"`
-	Version           int        `json:"version"`
-	Provider          string     `json:"provider"`
-	EncryptedEnvelope []byte     `json:"-"`
-	PublicPEM         string     `json:"publicPem,omitempty"`
-	FingerprintSHA256 string     `json:"fingerprintSha256,omitempty"`
-	State             string     `json:"state"`
-	VerifyUntil       *time.Time `json:"verifyUntil,omitzero"`
-	CreatedAt         time.Time  `json:"createdAt"`
+	ID                string    `json:"id"`
+	CredentialID      string    `json:"credentialId"`
+	Environment       string    `json:"environment"`
+	KeyRole           string    `json:"keyRole"`
+	Version           int       `json:"version"`
+	Provider          string    `json:"provider"`
+	EncryptedEnvelope []byte    `json:"-"`
+	PublicPEM         string    `json:"publicPem,omitempty"`
+	FingerprintSHA256 string    `json:"fingerprintSha256,omitempty"`
+	CreatedAt         time.Time `json:"createdAt"`
 }
 
-// TenantKeyEnvelopeRecord joins a live key_versions row with its owning connection metadata for KMS DEK re-wrapping.
+// CredentialUsageRecord counts successful runtime calls that matched one credential version.
+type CredentialUsageRecord struct {
+	Version  int       `json:"version"`
+	Action   string    `json:"action"`
+	Count    int64     `json:"count"`
+	LastSeen time.Time `json:"lastSeen"`
+}
+
+// TenantKeyEnvelopeRecord joins a live key_versions row with its credential scope for KMS DEK re-wrapping.
 type TenantKeyEnvelopeRecord struct {
 	KeyVersionID      string
 	TenantID          string
-	ConnectionID      string
-	ConnectionAlias   string
+	CredentialID      string
+	ScopeName         string
 	Environment       string
 	KeyRole           string
 	Version           int
 	Provider          string
 	EncryptedEnvelope []byte
-	State             string
 }
 
 // AppAPIKeyRecord represents a SHA-256-hashed scoped application Bearer API key (`snap_test_...` or `snap_live_...`).

@@ -61,4 +61,6 @@ func printServeUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  SNAP_PRESETS_DIR     bank preset catalog directory (default presets/banks)")
 	_, _ = fmt.Fprintln(w, "  SNAP_HTTP_ADDR       listen address (default :8080)")
 	_, _ = fmt.Fprintln(w, "  SNAP_ADMIN_TOKEN     bearer token for admin endpoints")
+	_, _ = fmt.Fprintln(w, "  SNAP_ROTATION_GRACE_HOURS_SANDBOX     default rotation grace window, 0-720 hours (default 24)")
+	_, _ = fmt.Fprintln(w, "  SNAP_ROTATION_GRACE_HOURS_PRODUCTION  default rotation grace window, 0-720 hours (default 24)")
 }

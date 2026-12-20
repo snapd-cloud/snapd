@@ -54,7 +54,7 @@ func CheckAuditBatch(t *testing.T, st *store.PostgresStore) {
 // Inputs: Missing key and synthetic metadata.
 // Outputs: No key record or archive is released.
 func TestInvalidRSAMaterial(t *testing.T) {
-	if _, err := new(Engine).storeBankKey(t.Context(), "id", "sandbox", nil, 0); err == nil {
+	if _, err := prepareBankKey(nil); err == nil {
 		t.Fatal("stored invalid RSA")
 	}
 	if pem, _, zip, err := publicBundle("test", "sandbox", "pem", nil); err == nil || pem != "" || zip != nil {

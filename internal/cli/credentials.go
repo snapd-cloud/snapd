@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"cmp"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"flag"
@@ -15,36 +16,124 @@ import (
 	"time"
 )
 
-// runCredentials requests bank handoff data without persisting it locally.
+// credentialCommand describes how one `snapd-cli credentials` subcommand maps onto the admin REST API.
+type credentialCommand struct {
+	method  string
+	suffix  string // appended to /v1/credentials/{name}/env/{env}
+	want    int
+	name    bool // requires --credential
+	env     bool // requires --env
+	version bool // requires --version
+}
+
+// credentialCommands lists every `snapd-cli credentials` subcommand.
+var credentialCommands = map[string]credentialCommand{
+	"list":     {method: http.MethodGet, want: http.StatusOK},
+	"show":     {method: http.MethodGet, want: http.StatusOK, name: true},
+	"generate": {method: http.MethodPost, suffix: "/generate", want: http.StatusCreated, name: true, env: true},
+	"get":      {method: http.MethodGet, suffix: "/handoff", want: http.StatusOK, name: true, env: true},
+	"rotate":   {method: http.MethodPost, suffix: "/rotate", want: http.StatusOK, name: true, env: true},
+	"versions": {method: http.MethodGet, suffix: "/versions", want: http.StatusOK, name: true, env: true},
+	"usage":    {method: http.MethodGet, suffix: "/usage", want: http.StatusOK, name: true, env: true},
+	"retire":   {method: http.MethodPost, suffix: "/retire", want: http.StatusOK, name: true, env: true, version: true},
+	"extend":   {method: http.MethodPost, suffix: "/extend", want: http.StatusOK, name: true, env: true, version: true},
+	"grace":    {method: http.MethodPut, suffix: "/grace-policy", want: http.StatusOK, name: true, env: true},
+}
+
+// runCredentials manages shared bank credentials through the admin REST API without persisting anything locally.
 //
-// Purpose: Deliver a single JSON result to a protected stdout consumer.
-// Inputs: generate or get, connection flags, SNAP_BASE_URL and SNAP_ADMIN_TOKEN.
+// Purpose: Generate handoff material, rotate components, inspect versions and usage, and end or extend grace windows.
+// Inputs: subcommand and flags, SNAP_BASE_URL and SNAP_ADMIN_TOKEN; `rotate --file -` reads the JSON body from stdin
+// so secrets never appear in argv or shell history.
 // Outputs: Exit code 0, 1 or 2. Never reproduce server error bodies or tokens.
 func runCredentials(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] != "generate" && args[0] != "get" {
+	if len(args) == 0 {
+		printRootUsage(stderr)
+		return 2
+	}
+	cmd, ok := credentialCommands[args[0]]
+	if !ok {
 		printRootUsage(stderr)
 		return 2
 	}
 	fs := flag.NewFlagSet("credentials "+args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	alias := fs.String("alias", "", "connection alias")
+	name := fs.String("credential", "", "bank credential name")
 	env := fs.String("env", "", "sandbox or production")
-	var req struct {
+	version := fs.Int("version", 0, "credential version")
+	var gen struct {
 		Client bool `json:"generateClientKey"`
 		Secret bool `json:"generateClientSecret"`
 		RSA    bool `json:"generateOutboundRsa"`
 		Bits   int  `json:"rsaBits,omitzero"`
 	}
-	if args[0] == "generate" {
-		fs.BoolVar(&req.Client, "client-key", true, "generate inbound client identifier")
-		fs.BoolVar(&req.Secret, "client-secret", true, "generate one-time inbound secret")
-		fs.BoolVar(&req.RSA, "rsa", true, "generate outbound RSA")
-		fs.IntVar(&req.Bits, "rsa-bits", 0, "RSA bits (default 2048)")
+	var file, reason *string
+	var hours, window *int
+	var followDefault *bool
+	switch args[0] {
+	case "generate":
+		fs.BoolVar(&gen.Client, "client-key", true, "generate inbound client identifier")
+		fs.BoolVar(&gen.Secret, "client-secret", true, "generate one-time inbound secret")
+		fs.BoolVar(&gen.RSA, "rsa", true, "generate outbound RSA")
+		fs.IntVar(&gen.Bits, "rsa-bits", 0, "RSA bits (default 2048)")
+	case "rotate":
+		file = fs.String("file", "", "JSON rotation body, or - for stdin")
+	case "usage":
+		window = fs.Int("window-hours", 6, "audit window in hours (1-720)")
+	case "retire":
+		reason = fs.String("reason", "", "why the transition ends early (required)")
+	case "extend":
+		hours = fs.Int("hours", 0, "hours to add (1-720)")
+		reason = fs.String("reason", "", "optional note")
+	case "grace":
+		hours = fs.Int("hours", -1, "grace window override in hours (0-720)")
+		followDefault = fs.Bool("default", false, "follow the workspace default")
 	}
-	if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || strings.TrimSpace(*alias) == "" || *alias == "." || *alias == ".." || strings.ContainsAny(*alias, "/\\") || (*env != "sandbox" && *env != "production") {
+	if fs.Parse(args[1:]) != nil || fs.NArg() != 0 ||
+		(cmd.name && !safePathSegment(*name)) || (cmd.env && *env != "sandbox" && *env != "production") ||
+		(cmd.version && *version < 1) {
 		fs.Usage()
 		return 2
 	}
+
+	var body any
+	switch args[0] {
+	case "generate":
+		body = gen
+	case "rotate":
+		raw, err := readRotationBody(*file)
+		if err != nil {
+			fmt.Fprintln(stderr, "rotation body must be a JSON object (--file path or -)")
+			return 2
+		}
+		body = raw
+	case "retire":
+		if strings.TrimSpace(*reason) == "" {
+			fs.Usage()
+			return 2
+		}
+		body = map[string]string{"reason": *reason}
+	case "extend":
+		if *hours < 1 || *hours > 720 {
+			fs.Usage()
+			return 2
+		}
+		body = struct {
+			Hours  int    `json:"hours"`
+			Reason string `json:"reason"`
+		}{*hours, *reason}
+	case "grace":
+		if *followDefault == (*hours >= 0) || *hours > 720 {
+			fs.Usage()
+			return 2
+		}
+		var grace *int
+		if !*followDefault {
+			grace = hours
+		}
+		body = map[string]*int{"graceHours": grace}
+	}
+
 	token := strings.TrimSpace(os.Getenv("SNAP_ADMIN_TOKEN"))
 	if token == "" {
 		fmt.Fprintln(stderr, "SNAP_ADMIN_TOKEN required")
@@ -56,19 +145,64 @@ func runCredentials(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "SNAP_BASE_URL requires HTTPS or loopback HTTP")
 		return 2
 	}
-	base.Path = strings.TrimRight(base.Path, "/") + "/v1/connections/" + *alias + "/env/" + *env + "/credentials"
-	method, want := http.MethodGet, http.StatusOK
-	var body io.Reader
-	var encodingErr error
-	if args[0] == "generate" {
-		method, want = http.MethodPost, http.StatusCreated
-		base.Path += "/generate"
-		var data []byte
-		data, encodingErr = json.Marshal(req)
-		body = bytes.NewReader(data)
+	base.Path = strings.TrimRight(base.Path, "/") + "/v1/credentials"
+	if cmd.name {
+		base.Path += "/" + *name
 	}
-	request, err := http.NewRequest(method, base.String(), body)
-	return sendCredentialRequest(request, token, errors.Join(encodingErr, err), want, stdout, stderr)
+	if cmd.env {
+		base.Path += "/env/" + *env
+	}
+	if cmd.version {
+		base.Path += fmt.Sprintf("/versions/%d", *version)
+	}
+	base.Path += cmd.suffix
+	if window != nil {
+		base.RawQuery = url.Values{"windowHours": {fmt.Sprint(*window)}}.Encode()
+	}
+	var reader io.Reader
+	var encodingErr error
+	if body != nil {
+		var data []byte
+		data, encodingErr = json.Marshal(body)
+		reader = bytes.NewReader(data)
+	}
+	request, err := http.NewRequest(cmd.method, base.String(), reader)
+	return sendCredentialRequest(request, token, errors.Join(encodingErr, err), cmd.want, stdout, stderr)
+}
+
+// safePathSegment reports whether s can be used as one URL path segment.
+//
+// Purpose: Rejects empty names, dot segments and separators before building admin URLs.
+// Inputs: s.
+// Outputs: true when safe.
+func safePathSegment(s string) bool {
+	return strings.TrimSpace(s) != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/\\?#")
+}
+
+// readRotationBody loads a rotation request JSON object from a file or stdin.
+//
+// Purpose: Keeps new secrets and keys out of argv and shell history.
+// Inputs: path (file path, or "-" for stdin).
+// Outputs: Raw JSON object, or an error for a missing path or a non-object body.
+func readRotationBody(path string) (jsontext.Value, error) {
+	var data []byte
+	var err error
+	switch path {
+	case "":
+		return nil, errors.New("missing --file")
+	case "-":
+		data, err = io.ReadAll(io.LimitReader(os.Stdin, 512*1024))
+	default:
+		data, err = os.ReadFile(path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var obj map[string]jsontext.Value
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return nil, err
+	}
+	return jsontext.Value(data), nil
 }
 
 // Purpose: Send only a successfully prepared credential request.

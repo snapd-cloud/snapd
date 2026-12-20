@@ -6,12 +6,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"uuid"
 
-	"github.com/snapd-cloud/snapd/pkg/preset"
 	"github.com/snapd-cloud/snapd/pkg/store"
 )
 
+// GenerateCredentialsRequest selects which bank-facing credentials snapd generates for a credential environment.
 type GenerateCredentialsRequest struct {
 	// ClientKeyGenerator lets an embedding service enforce its identifier format after conflict checks.
 	ClientKeyGenerator   func() (string, error) `json:"-"`
@@ -23,7 +24,7 @@ type GenerateCredentialsRequest struct {
 
 // PartnerCredentials deliberately excludes the callback secret.
 type PartnerCredentials struct {
-	Connection        string `json:"connection"`
+	Credential        string `json:"credential"`
 	Environment       string `json:"environment"`
 	InboundClientKey  string `json:"inboundClientKey,omitempty"`
 	PublicKeyPEM      string `json:"publicKeyPem,omitempty"`
@@ -59,139 +60,158 @@ func callbackSecret(lengths []int) (string, error) {
 	return "", ErrInvalidRequest
 }
 
-// credentialConnection resolves an administrative credential scope.
+// generateClientKey produces an inbound X-CLIENT-KEY with the host's generator or a random UUID.
 //
-// Purpose: Validate the environment before provisioning any key material.
-// Inputs: Tenant-scoped context, alias and environment.
-// Outputs: Snapshot or mapped lookup error.
-func (e *Engine) credentialConnection(ctx context.Context, alias, env string) (store.ConnectionRecord, error) {
-	if env != store.EnvSandbox && env != store.EnvProduction {
-		return store.ConnectionRecord{}, ErrInvalidRequest
+// Purpose: One place for client identifier generation during issuance and rotation.
+// Inputs: gen (optional host generator).
+// Outputs: Non-empty identifier, or ErrInvalidRequest / generator error.
+func generateClientKey(gen func() (string, error)) (string, error) {
+	if gen == nil {
+		return uuid.NewV4().String(), nil
 	}
-	conn, err := e.store.GetConnectionByAlias(ctx, alias)
-	if errors.Is(err, store.ErrNotFound) {
-		return store.ConnectionRecord{}, ErrNotAvailable
+	key, err := gen()
+	if err != nil {
+		return "", err
 	}
-	return conn, err
+	if key == "" {
+		return "", ErrInvalidRequest
+	}
+	return key, nil
 }
 
 // CheckCredentialIssuance validates a proposed handoff without provisioning.
 //
 // Purpose: Reject invalid or conflicting proposals before queueing or generating keys.
-// Inputs: Tenant-scoped context, alias, environment and requested components.
-// Outputs: The resolved connection or an error. This does not reserve any slot.
-func (e *Engine) CheckCredentialIssuance(ctx context.Context, alias, env string, req GenerateCredentialsRequest) (store.ConnectionRecord, error) {
+// Inputs: Tenant-scoped context, credential name, environment and requested components.
+// Outputs: The resolved credential or an error. This does not reserve any slot.
+func (e *Engine) CheckCredentialIssuance(ctx context.Context, name, env string, req GenerateCredentialsRequest) (store.BankCredentialRecord, error) {
 	switch req.RSABits {
 	case 0, 2048, 3072, 4096:
 	default:
-		return store.ConnectionRecord{}, ErrInvalidRequest
+		return store.BankCredentialRecord{}, ErrInvalidRequest
 	}
 	if !req.GenerateOutboundRSA && (req.RSABits != 0 || (!req.GenerateClientKey && !req.GenerateClientSecret)) {
-		return store.ConnectionRecord{}, ErrInvalidRequest
+		return store.BankCredentialRecord{}, ErrInvalidRequest
 	}
-	conn, err := e.credentialConnection(ctx, alias, env)
+	cred, err := e.credentialEnv(ctx, name, env)
 	if err != nil {
-		return store.ConnectionRecord{}, err
+		return store.BankCredentialRecord{}, err
 	}
-	var roles []string
-	if req.GenerateClientSecret {
-		roles = append(roles, store.KeyRoleInboundCallbackHMAC)
-	}
-	if req.GenerateOutboundRSA {
-		roles = append(roles, store.KeyRoleOutboundRSA)
-	}
-	taken, err := e.store.CredentialConflict(ctx, conn.ID, env, req.GenerateClientKey, roles)
+	cur, _, err := e.activeVersion(ctx, cred.ID, env)
 	if err != nil {
-		return store.ConnectionRecord{}, err
+		return store.BankCredentialRecord{}, err
 	}
-	if taken {
-		return store.ConnectionRecord{}, ErrConflict
+	if issuanceConflict(cur, req) {
+		return store.BankCredentialRecord{}, ErrConflict
 	}
+	return cred, nil
+}
 
-	return conn, nil
+// issuanceConflict reports whether any requested slot is already filled on the ACTIVE version.
+//
+// Purpose: First issuance never overwrites; replacing material is a rotation.
+// Inputs: cur (ACTIVE version, zero when none), req.
+// Outputs: true on conflict.
+func issuanceConflict(cur store.CredentialVersionRecord, req GenerateCredentialsRequest) bool {
+	return (req.GenerateClientKey && cur.InboundClientKey != "") ||
+		(req.GenerateClientSecret && cur.InboundCallbackKeyID != "") ||
+		(req.GenerateOutboundRSA && cur.OutboundRSAKeyID != "")
 }
 
 // GenerateCredentials issues selected bank-facing credentials once.
 //
 // Purpose: Bootstrap a PJP before receiving outbound credentials from the bank.
-// Inputs: Tenant context, alias, environment and explicitly requested roles.
+// Inputs: Tenant context, credential name, environment and explicitly requested roles.
 // Outputs: Newly issued data only after atomic commit, or no material on error.
-func (e *Engine) GenerateCredentials(ctx context.Context, alias, env string, req GenerateCredentialsRequest) (IssuedCredentials, error) {
-	conn, err := e.CheckCredentialIssuance(ctx, alias, env, req)
+func (e *Engine) GenerateCredentials(ctx context.Context, name, env string, req GenerateCredentialsRequest) (IssuedCredentials, error) {
+	cred, err := e.CheckCredentialIssuance(ctx, name, env, req)
 	if err != nil {
 		return IssuedCredentials{}, err
 	}
-	out := IssuedCredentials{Connection: conn.Alias, Environment: env}
+	out := IssuedCredentials{PartnerCredentials: PartnerCredentials{Credential: cred.Name, Environment: env}}
 	var keys []store.KeyVersionRecord
 	if req.GenerateClientKey {
-		if req.ClientKeyGenerator == nil {
-			out.InboundClientKey = uuid.NewV4().String()
-		} else {
-			out.InboundClientKey, err = req.ClientKeyGenerator()
-			if err != nil {
-				return IssuedCredentials{}, err
-			}
-			if out.InboundClientKey == "" {
-				return IssuedCredentials{}, ErrInvalidRequest
-			}
+		if out.InboundClientKey, err = generateClientKey(req.ClientKeyGenerator); err != nil {
+			return IssuedCredentials{}, err
 		}
 	}
 	if req.GenerateClientSecret {
-		profile, err := preset.ParseYAML([]byte(conn.ProfileYAMLSnapshot))
+		allowed, restricted, err := e.secretPolicy(ctx, cred)
 		if err != nil {
 			return IssuedCredentials{}, err
 		}
-		secret, err := callbackSecret(profile.WireRules.SecretPolicy.AllowedByteLengths)
+		if restricted && len(allowed) == 0 {
+			return IssuedCredentials{}, ErrInvalidRequest
+		}
+		secret, err := callbackSecret(allowed)
 		if err != nil {
 			return IssuedCredentials{}, err
 		}
-		key, err := e.prepareHMAC(ctx, conn, env, store.DirectionInbound, store.KeyRoleInboundCallbackHMAC, []byte(secret))
+		key, err := e.prepareHMAC(ctx, cred, env, store.DirectionInbound, store.KeyRoleInboundCallbackHMAC, []byte(secret))
 		if err != nil {
 			return IssuedCredentials{}, err
 		}
 		keys = append(keys, key)
-		out.InboundClientSecret = secret
-		out.SecretShownOnce = true
+		out.InboundClientSecret, out.SecretShownOnce = secret, true
 	}
 	if req.GenerateOutboundRSA {
-		key, err := e.prepareRSA(ctx, conn, env, cmp.Or(req.RSABits, 2048))
+		key, err := e.prepareRSA(ctx, cred, env, cmp.Or(req.RSABits, 2048))
 		if err != nil {
 			return IssuedCredentials{}, err
 		}
 		keys = append(keys, key)
-		out.PublicKeyPEM = key.PublicPEM
-		out.FingerprintSHA256 = key.FingerprintSHA256
+		out.PublicKeyPEM, out.FingerprintSHA256 = key.PublicPEM, key.FingerprintSHA256
 	}
-	if err = e.store.IssueCredentials(ctx, conn, env, out.InboundClientKey, keys); err != nil {
+	_, _, err = e.store.ReviseCredential(ctx, store.CredentialRevision{
+		CredentialID: cred.ID,
+		Environment:  env,
+		NewKeys:      keys,
+		Now:          e.now(),
+		Actor:        "admin",
+		Apply: func(cur store.CredentialVersionRecord, _ bool) (store.CredentialVersionRecord, bool, error) {
+			if issuanceConflict(cur, req) {
+				return cur, false, ErrConflict
+			}
+			next := cur
+			next.ChangedComponents = nil
+			if out.InboundClientKey != "" {
+				next.InboundClientKey = out.InboundClientKey
+				next.ChangedComponents = append(next.ChangedComponents, ComponentInboundClientKey)
+			}
+			for _, k := range keys {
+				next.ChangedComponents = append(next.ChangedComponents, k.KeyRole)
+			}
+			return next, true, nil
+		},
+	})
+	if err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			return IssuedCredentials{}, ErrConflict
 		}
 		return IssuedCredentials{}, err
 	}
 	e.accel.invalidateAll()
+	e.auditCredential(ctx, "admin", "CREDENTIALS_GENERATED", cred.Name, env, 0, "")
 	return out, nil
 }
 
 // CredentialMetadata retrieves only identifiers and public material.
 //
 // Purpose: Reconstruct the non-secret portion of a bank handoff.
-// Inputs: Tenant context, alias and environment.
+// Inputs: Tenant context, credential name and environment.
 // Outputs: Available client identifier and active public key, or a lookup error.
-func (e *Engine) CredentialMetadata(ctx context.Context, alias, env string) (PartnerCredentials, error) {
-	conn, err := e.credentialConnection(ctx, alias, env)
+func (e *Engine) CredentialMetadata(ctx context.Context, name, env string) (PartnerCredentials, error) {
+	cred, err := e.credentialEnv(ctx, name, env)
 	if err != nil {
 		return PartnerCredentials{}, err
 	}
-	ep, err := e.store.GetPartnerEndpoint(ctx, conn.ID, env)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
+	cur, _, err := e.activeVersion(ctx, cred.ID, env)
+	if err != nil {
 		return PartnerCredentials{}, err
 	}
-	key, err := e.store.GetActiveKeyVersion(ctx, conn.ID, env, store.KeyRoleOutboundRSA)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return PartnerCredentials{}, err
+	key, _ := cur.Key(store.KeyRoleOutboundRSA)
+	if cur.InboundClientKey == "" && key.PublicPEM == "" {
+		return PartnerCredentials{}, fmt.Errorf("%w: no handoff material for %s/%s", ErrNotAvailable, cred.Name, env)
 	}
-	if ep.InboundClientKey == "" && key.PublicPEM == "" {
-		return PartnerCredentials{}, ErrNotAvailable
-	}
-	return PartnerCredentials{Connection: conn.Alias, Environment: env, InboundClientKey: ep.InboundClientKey, PublicKeyPEM: key.PublicPEM, FingerprintSHA256: key.FingerprintSHA256}, nil
+	return PartnerCredentials{Credential: cred.Name, Environment: env, InboundClientKey: cur.InboundClientKey, PublicKeyPEM: key.PublicPEM, FingerprintSHA256: key.FingerprintSHA256}, nil
 }

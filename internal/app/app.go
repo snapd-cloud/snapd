@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +27,9 @@ type EnvConfig struct {
 	PresetsDir   string
 	HTTPAddr     string
 	AdminToken   string
+	// Default rotation grace windows (hours) for credentials without an override; nil means 24.
+	SandboxGraceHours    *int
+	ProductionGraceHours *int
 }
 
 // ConfigFromLookup parses immutable `SNAP_*` daemon settings using the provided environment lookup function.
@@ -46,10 +50,52 @@ func ConfigFromLookup(getenv func(string) string) (EnvConfig, error) {
 	if cfg.DatabaseURL == "" {
 		return EnvConfig{}, errors.New("app: SNAP_DATABASE_URL is required")
 	}
+	var err error
+	if cfg.SandboxGraceHours, err = graceHoursFromEnv(getenv, "SNAP_ROTATION_GRACE_HOURS_SANDBOX"); err != nil {
+		return EnvConfig{}, err
+	}
+	if cfg.ProductionGraceHours, err = graceHoursFromEnv(getenv, "SNAP_ROTATION_GRACE_HOURS_PRODUCTION"); err != nil {
+		return EnvConfig{}, err
+	}
 	if cfg.KMSProvider != provider.ProviderAWSKMS && cfg.KMSMasterKey == "" {
 		return EnvConfig{}, errors.New("app: SNAP_KMS_MASTER_KEY is required (64-char hex or base64 32-byte key)")
 	}
 	return cfg, nil
+}
+
+// graceHoursFromEnv reads a default rotation grace window in hours (0..720, default 24).
+//
+// Purpose: Lets self-hosted operators choose Sandbox and Production grace defaults at deploy time.
+// Inputs: getenv, key (environment variable name).
+// Outputs: Hours (nil when unset), or an error naming the variable when the value is not an integer in range.
+func graceHoursFromEnv(getenv func(string) string, key string) (*int, error) {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return nil, nil
+	}
+	hours, err := strconv.Atoi(raw)
+	if err != nil || hours < 0 || hours > store.MaxGraceHours {
+		return nil, fmt.Errorf("app: %s must be an integer between 0 and %d", key, store.MaxGraceHours)
+	}
+	return &hours, nil
+}
+
+// graceDefault returns the engine GraceDefault for the configured per-environment defaults.
+//
+// Purpose: Falls back to 24 hours for an environment without an explicit default.
+// Inputs: cfg.
+// Outputs: Function mapping an environment to hours.
+func graceDefault(cfg EnvConfig) func(context.Context, string) int {
+	return func(_ context.Context, environment string) int {
+		hours := cfg.SandboxGraceHours
+		if environment == store.EnvProduction {
+			hours = cfg.ProductionGraceHours
+		}
+		if hours == nil {
+			return 24
+		}
+		return *hours
+	}
 }
 
 // Run boots PostgreSQL migrations, KMS LocalVault, preset catalog sync, and the HTTP server until ctx is canceled.
@@ -84,9 +130,10 @@ func Run(ctx context.Context, cfg EnvConfig, readyAddrCh chan<- string) error {
 	}
 
 	eng, err := startEngine(ctx, engine.Config{
-		Store:   st,
-		Vault:   vault,
-		Catalog: cat,
+		Store:        st,
+		Vault:        vault,
+		Catalog:      cat,
+		GraceDefault: graceDefault(cfg),
 	})
 	if err != nil {
 		return err

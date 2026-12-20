@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 	"uuid"
 
 	"github.com/snapd-cloud/snapd/pkg/store"
@@ -210,7 +211,15 @@ func TestMigrateAdoptsLegacyDatabase(t *testing.T) {
 	if _, err := st.Pool().Exec(ctx, embedded[0].SQL); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.CreateConnection(ctx, store.ConnectionRecord{Alias: "legacy"}); err != nil {
+	// A 001-era connection with an endpoint, an ACTIVE key and an older VERIFY_ONLY key.
+	if _, err := st.Pool().Exec(ctx, `
+		INSERT INTO connections (id, alias, bank_slug, bank_name, payment_method, preset_version, profile_yaml_snapshot, profile_hash_sha256, rotation_grace_hours)
+		VALUES ('11111111-1111-1111-1111-111111111111', 'legacy', 'nobu', 'Nobu', 'qris-mpm', '1.4.5', 'apiVersion: snapd.cloud/v1', 'h', 48);
+		INSERT INTO partner_endpoints (id, connection_id, environment, outbound_base_url, outbound_client_key, outbound_partner_id, inbound_client_key)
+		VALUES (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', 'sandbox', 'https://sbx.bank', 'ck', 'pid', 'in-ck');
+		INSERT INTO key_versions (id, connection_id, environment, key_role, version, provider, encrypted_envelope, state, verify_until)
+		VALUES (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', 'sandbox', 'outbound_hmac', 1, 'local-vault', 'old', 'VERIFY_ONLY', NOW() + INTERVAL '1 hour'),
+		       (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', 'sandbox', 'outbound_hmac', 2, 'local-vault', 'new', 'ACTIVE', NULL);`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -218,8 +227,21 @@ func TestMigrateAdoptsLegacyDatabase(t *testing.T) {
 	if err != nil || len(applied) != len(embedded) || applied[0].Version != 1 {
 		t.Fatalf("adopt legacy: %v, %v", versions(applied), err)
 	}
-	if _, err := st.GetConnectionByAlias(ctx, "legacy"); err != nil {
-		t.Fatalf("legacy row lost: %v", err)
+	conn, err := st.GetConnectionByAlias(ctx, "legacy")
+	if err != nil || conn.CredentialName != "legacy" {
+		t.Fatalf("legacy row lost: %+v %v", conn, err)
+	}
+	cred, err := st.GetCredentialByName(ctx, "legacy")
+	if err != nil || cred.GraceOverride(store.EnvSandbox) == nil || *cred.GraceOverride(store.EnvSandbox) != 48 {
+		t.Fatalf("legacy grace not carried: %+v %v", cred, err)
+	}
+	live, err := st.ListCredentialVersions(ctx, cred.ID, store.EnvSandbox, true, time.Now())
+	if err != nil || len(live) != 1 || live[0].Version != 1 || live[0].OutboundClientKey != "ck" || live[0].InboundClientKey != "in-ck" ||
+		string(live[0].Keys[store.KeyRoleOutboundHMAC].EncryptedEnvelope) != "new" {
+		t.Fatalf("legacy endpoint and active key not migrated into v1: %+v %v", live, err)
+	}
+	if tableExists(t, st, "partner_endpoints") {
+		t.Fatal("partner_endpoints should be dropped")
 	}
 }
 
