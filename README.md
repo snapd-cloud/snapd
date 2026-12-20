@@ -79,7 +79,8 @@ docker run -d --name snapd --network snapd -p 8080:8080 \
   -e SNAP_DATABASE_URL -e SNAP_KMS_MASTER_KEY -e SNAP_ADMIN_TOKEN \
   ghcr.io/snapd-cloud/snapd:0.1.0
 
-curl -s http://localhost:8080/healthz
+# snapd applies migrations first, so wait a few seconds until it listens.
+until curl -fs http://localhost:8080/healthz; do sleep 1; done
 # {"status":"ok","database":"connected","kms":{"provider":"local-vault","keyId":"snapd-kek-v1","sealed":true,...}}
 ```
 
