@@ -275,6 +275,8 @@ type KeyVersionRecord struct {
 	PublicPEM         string    `json:"publicPem,omitempty"`
 	FingerprintSHA256 string    `json:"fingerprintSha256,omitempty"`
 	CreatedAt         time.Time `json:"createdAt"`
+	// Escrow is written alongside the key version on insert and is never read back through this record.
+	Escrow *EscrowSeal `json:"-"`
 }
 
 // CredentialUsageRecord counts successful runtime calls that matched one credential version.

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"uuid"
 
 	"github.com/snapd-cloud/snapd/pkg/canonical"
 	snapcrypto "github.com/snapd-cloud/snapd/pkg/crypto"
@@ -80,7 +81,9 @@ type RotateBankCredentialRequest struct {
 	InboundCallbackSecret         string `json:"inboundCallbackSecret,omitempty"`
 	GenerateInboundCallbackSecret bool   `json:"generateInboundCallbackSecret,omitzero"`
 	RegenerateOutboundRSA         bool   `json:"regenerateOutboundRsa,omitzero"`
-	RSABits                       int    `json:"rsaBits,omitzero"`
+	// EscrowOutboundRSA generates the RSA key in Escrow mode (sealed to the Recovery Key); fixed for the key's life.
+	EscrowOutboundRSA bool `json:"escrowOutboundRsa,omitzero"`
+	RSABits           int  `json:"rsaBits,omitzero"`
 	// GraceHours overrides the credential's policy for this rotation only (0..720; 0 retires the old version now).
 	GraceHours *int   `json:"graceHours,omitzero"`
 	Actor      string `json:"actor,omitempty"`
@@ -424,30 +427,50 @@ func (e *Engine) secretPolicy(ctx context.Context, cred store.BankCredentialReco
 
 // prepareRSA generates a sealed RSA keypair scoped to the credential.
 //
-// Purpose: Builds our outbound signing key without committing it.
-// Inputs: ctx, cred, env, bits.
-// Outputs: Sealed key record, or ErrInvalidRequest from the vault.
-func (e *Engine) prepareRSA(ctx context.Context, cred store.BankCredentialRecord, env string, bits int) (store.KeyVersionRecord, error) {
-	created, err := e.vault.CreateRSA(ctx, provider.CreateRSARequest{
+// Purpose: Builds our outbound signing key without committing it. In Escrow mode the private key is also sealed to
+// the Recovery Key before the provider erases it; otherwise it stays non-exportable for its whole life.
+// Inputs: ctx, cred, env, bits, escrowMode.
+// Outputs: Sealed key record, or ErrInvalidRequest (vault failure, or Escrow mode without a Recovery Key).
+func (e *Engine) prepareRSA(ctx context.Context, cred store.BankCredentialRecord, env string, bits int, escrowMode bool) (store.KeyVersionRecord, error) {
+	req := provider.CreateRSARequest{
 		KeyID:    fmt.Sprintf("%s-%s-rsa", cred.Name, env),
 		Bits:     bits,
 		ScopeAAD: provider.ScopeAADForTenant(cred.TenantID, cred.Name, env, store.DirectionOutbound, store.KeyRoleOutboundRSA),
-	})
+	}
+	id := uuid.NewV7().String()
+	var seal *store.EscrowSeal
+	if escrowMode {
+		rcpt, err := e.recoveryRecipient(ctx)
+		if err != nil {
+			return store.KeyVersionRecord{}, err
+		}
+		if rcpt.IsZero() {
+			return store.KeyVersionRecord{}, fmt.Errorf("%w: Escrow mode needs a Recovery Key; set one up first", ErrInvalidRequest)
+		}
+		req.Escrow = func(pem []byte) (err error) {
+			seal, err = e.sealEscrow(ctx, rcpt, cred, env, store.KeyRoleOutboundRSA, id, pem)
+			return err
+		}
+	}
+	created, err := e.vault.CreateRSA(ctx, req)
 	if err != nil {
 		return store.KeyVersionRecord{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	return store.KeyVersionRecord{
+		ID:                id,
 		KeyRole:           store.KeyRoleOutboundRSA,
 		Provider:          created.Ref.Provider,
 		EncryptedEnvelope: created.EncryptedEnvelope,
 		PublicPEM:         string(created.PublicKeyPEM),
 		FingerprintSHA256: created.FingerprintSHA256,
+		Escrow:            seal,
 	}, nil
 }
 
 // prepareHMAC seals a raw HMAC secret scoped to the credential after checking the presets' byte-length policy.
 //
-// Purpose: Seals 36-byte UUID or 64-byte secrets exactly as given (never padded, hashed or decoded).
+// Purpose: Seals 36-byte UUID or 64-byte secrets exactly as given (never padded, hashed or decoded), and seals an
+// escrow copy to the tenant's Recovery Key when one is configured (seal-on-write).
 // Inputs: ctx, cred, env, direction, keyRole, secretBytes (raw UTF-8 bytes).
 // Outputs: Sealed key record, or ErrInvalidRequest.
 func (e *Engine) prepareHMAC(ctx context.Context, cred store.BankCredentialRecord, env, direction, keyRole string, secretBytes []byte) (store.KeyVersionRecord, error) {
@@ -466,7 +489,17 @@ func (e *Engine) prepareHMAC(ctx context.Context, cred store.BankCredentialRecor
 	if err != nil {
 		return store.KeyVersionRecord{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
-	return store.KeyVersionRecord{KeyRole: keyRole, Provider: prov.Ref.Provider, EncryptedEnvelope: prov.EncryptedEnvelope}, nil
+	rec := store.KeyVersionRecord{ID: uuid.NewV7().String(), KeyRole: keyRole, Provider: prov.Ref.Provider, EncryptedEnvelope: prov.EncryptedEnvelope}
+	rcpt, err := e.recoveryRecipient(ctx)
+	if err != nil {
+		return store.KeyVersionRecord{}, err
+	}
+	if !rcpt.IsZero() {
+		if rec.Escrow, err = e.sealEscrow(ctx, rcpt, cred, env, keyRole, rec.ID, secretBytes); err != nil {
+			return store.KeyVersionRecord{}, err
+		}
+	}
+	return rec, nil
 }
 
 // prepareBankKey parses, normalizes and fingerprints the bank's RSA public key.
@@ -525,7 +558,7 @@ func (e *Engine) ConfigureCredentialEnvironment(ctx context.Context, name, env s
 	}
 	var keys []store.KeyVersionRecord
 	if req.GenerateOutboundRSA {
-		k, err := e.prepareRSA(ctx, cred, env, cmp.Or(req.RSABits, 2048))
+		k, err := e.prepareRSA(ctx, cred, env, cmp.Or(req.RSABits, 2048), req.EscrowOutboundRSA)
 		if err != nil {
 			return ConfigureEnvironmentResult{}, err
 		}
@@ -668,7 +701,7 @@ func (e *Engine) RotateBankCredential(ctx context.Context, name, env string, req
 
 	var keys []store.KeyVersionRecord
 	if req.RegenerateOutboundRSA {
-		k, err := e.prepareRSA(ctx, cred, env, cmp.Or(req.RSABits, 2048))
+		k, err := e.prepareRSA(ctx, cred, env, cmp.Or(req.RSABits, 2048), req.EscrowOutboundRSA)
 		if err != nil {
 			return RotateBankCredentialResult{}, err
 		}
