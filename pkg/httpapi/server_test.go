@@ -62,6 +62,16 @@ func TestMain(m *testing.M) {
 // Outputs: *httptest.Server automatically closed on test completion.
 func newTestHTTPServer(t *testing.T, adminToken string) *httptest.Server {
 	t.Helper()
+	return newTestHTTPServerWith(t, adminToken, nil)
+}
+
+// newTestHTTPServerWith is newTestHTTPServer with a hook to adjust the engine configuration.
+//
+// Purpose: Lets escrow tests enable SNAP_ESCROW_KEK and a bundle signer on the same clean database setup.
+// Inputs: t, adminToken, configure (optional, may be nil).
+// Outputs: Running httptest.Server.
+func newTestHTTPServerWith(t *testing.T, adminToken string, configure func(*engine.Config)) *httptest.Server {
+	t.Helper()
 	ctx := t.Context()
 
 	st, err := store.NewPostgresStore(ctx, httpPGConnString)
@@ -97,11 +107,11 @@ func newTestHTTPServer(t *testing.T, adminToken string) *httptest.Server {
 	if _, err := cat.Add(nobu24); err != nil {
 		t.Fatalf("cat.Add nobu 2.4.0 failed: %v", err)
 	}
-	eng, err := engine.New(engine.Config{
-		Store:   st,
-		Vault:   vault,
-		Catalog: cat,
-	})
+	cfg := engine.Config{Store: st, Vault: vault, Catalog: cat}
+	if configure != nil {
+		configure(&cfg)
+	}
+	eng, err := engine.New(cfg)
 	if err != nil {
 		t.Fatalf("engine.New failed: %v", err)
 	}

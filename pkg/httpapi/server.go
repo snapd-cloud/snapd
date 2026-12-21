@@ -116,6 +116,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/credentials/{name}/env/{environment}/versions/{version}/retire", s.requireAdmin(s.handleRetireVersion))
 	s.mux.HandleFunc("POST /v1/credentials/{name}/env/{environment}/versions/{version}/extend", s.requireAdmin(s.handleExtendVersion))
 
+	s.mux.HandleFunc("POST /v1/credentials/{name}/env/{environment}/export-bundle", s.requireAdmin(s.handleExportBundle))
+	s.mux.HandleFunc("GET /v1/escrow", s.requireAdmin(s.handleEscrowStatus))
+	s.mux.HandleFunc("PUT /v1/escrow/recipient", s.requireAdmin(s.handleSetRecoveryRecipient))
 	s.mux.HandleFunc("GET /v1/app-keys", s.requireAdmin(s.handleListAppKeys))
 	s.mux.HandleFunc("POST /v1/app-keys", s.requireAdmin(s.handleIssueAppKey))
 	s.mux.HandleFunc("DELETE /v1/app-keys/{id}", s.requireAdmin(s.handleRevokeAppKey))
@@ -822,6 +825,8 @@ func writeError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusConflict, ErrorBody{Code: "KEY_NOT_ACTIVE", Message: err.Error()})
 	case errors.Is(err, engine.ErrConflict):
 		writeJSON(w, http.StatusConflict, ErrorBody{Code: "ROTATION_CONFLICT", Message: err.Error()})
+	case errors.Is(err, engine.ErrEscrowDisabled):
+		writeJSON(w, http.StatusConflict, ErrorBody{Code: "ESCROW_DISABLED", Message: "escrow needs SNAP_ESCROW_KEK and SNAP_BUNDLE_SIGNING_KEY"})
 	default:
 		writeJSON(w, http.StatusServiceUnavailable, ErrorBody{Code: "PROVIDER_UNAVAILABLE", Message: "internal provider or storage error"})
 	}

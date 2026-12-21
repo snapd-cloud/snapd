@@ -134,18 +134,11 @@ func runCredentials(args []string, stdout, stderr io.Writer) int {
 		body = map[string]*int{"graceHours": grace}
 	}
 
-	token := strings.TrimSpace(os.Getenv("SNAP_ADMIN_TOKEN"))
-	if token == "" {
-		fmt.Fprintln(stderr, "SNAP_ADMIN_TOKEN required")
-		return 1
+	base, token, code := adminBase(stderr)
+	if code != 0 {
+		return code
 	}
-	base, err := url.Parse(cmp.Or(os.Getenv("SNAP_BASE_URL"), "http://localhost:8080"))
-	if err != nil || base.Hostname() == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" ||
-		!(base.Scheme == "https" || base.Scheme == "http" && (base.Hostname() == "localhost" || base.Hostname() == "127.0.0.1" || base.Hostname() == "::1")) {
-		fmt.Fprintln(stderr, "SNAP_BASE_URL requires HTTPS or loopback HTTP")
-		return 2
-	}
-	base.Path = strings.TrimRight(base.Path, "/") + "/v1/credentials"
+	base.Path += "/v1/credentials"
 	if cmd.name {
 		base.Path += "/" + *name
 	}
@@ -168,6 +161,27 @@ func runCredentials(args []string, stdout, stderr io.Writer) int {
 	}
 	request, err := http.NewRequest(cmd.method, base.String(), reader)
 	return sendCredentialRequest(request, token, errors.Join(encodingErr, err), cmd.want, stdout, stderr)
+}
+
+// adminBase reads SNAP_BASE_URL and SNAP_ADMIN_TOKEN for admin REST calls.
+//
+// Purpose: One place that refuses plaintext HTTP to a remote host and a missing token.
+// Inputs: stderr (for the one-line reason).
+// Outputs: Base URL with its path trimmed of "/", the token, and exit code 0 (ok), 1 (no token) or 2 (bad URL).
+func adminBase(stderr io.Writer) (*url.URL, string, int) {
+	token := strings.TrimSpace(os.Getenv("SNAP_ADMIN_TOKEN"))
+	if token == "" {
+		fmt.Fprintln(stderr, "SNAP_ADMIN_TOKEN required")
+		return nil, "", 1
+	}
+	base, err := url.Parse(cmp.Or(os.Getenv("SNAP_BASE_URL"), "http://localhost:8080"))
+	if err != nil || base.Hostname() == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" ||
+		!(base.Scheme == "https" || base.Scheme == "http" && (base.Hostname() == "localhost" || base.Hostname() == "127.0.0.1" || base.Hostname() == "::1")) {
+		fmt.Fprintln(stderr, "SNAP_BASE_URL requires HTTPS or loopback HTTP")
+		return nil, "", 2
+	}
+	base.Path = strings.TrimRight(base.Path, "/")
+	return base, token, 0
 }
 
 // safePathSegment reports whether s can be used as one URL path segment.

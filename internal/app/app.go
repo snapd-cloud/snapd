@@ -3,6 +3,7 @@ package app
 import (
 	"cmp"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/snapd-cloud/snapd/pkg/engine"
+	"github.com/snapd-cloud/snapd/pkg/escrow"
 	"github.com/snapd-cloud/snapd/pkg/httpapi"
 	"github.com/snapd-cloud/snapd/pkg/preset"
 	"github.com/snapd-cloud/snapd/pkg/provider"
@@ -30,6 +32,9 @@ type EnvConfig struct {
 	// Default rotation grace windows (hours) for credentials without an override; nil means 24.
 	SandboxGraceHours    *int
 	ProductionGraceHours *int
+	// Escrow and BundleSigner come from SNAP_ESCROW_KEK and SNAP_BUNDLE_SIGNING_KEY; nil disables escrow.
+	Escrow       escrow.Wrapper
+	BundleSigner ed25519.PrivateKey
 }
 
 // ConfigFromLookup parses immutable `SNAP_*` daemon settings using the provided environment lookup function.
@@ -59,6 +64,9 @@ func ConfigFromLookup(getenv func(string) string) (EnvConfig, error) {
 	}
 	if cfg.KMSProvider != provider.ProviderAWSKMS && cfg.KMSMasterKey == "" {
 		return EnvConfig{}, errors.New("app: SNAP_KMS_MASTER_KEY is required (64-char hex or base64 32-byte key)")
+	}
+	if cfg.Escrow, cfg.BundleSigner, err = escrow.FromEnv(getenv("SNAP_ESCROW_KEK"), getenv("SNAP_BUNDLE_SIGNING_KEY")); err != nil {
+		return EnvConfig{}, err
 	}
 	return cfg, nil
 }
@@ -134,6 +142,8 @@ func Run(ctx context.Context, cfg EnvConfig, readyAddrCh chan<- string) error {
 		Vault:        vault,
 		Catalog:      cat,
 		GraceDefault: graceDefault(cfg),
+		Escrow:       cfg.Escrow,
+		BundleSigner: cfg.BundleSigner,
 	})
 	if err != nil {
 		return err
