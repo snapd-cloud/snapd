@@ -630,3 +630,59 @@ func TestAWSKMSVaultEnvBootstrapErrorBranchesAndLiveFloci(t *testing.T) {
 		}
 	}
 }
+
+// TestKMSEscrowWrapper covers the escrow layer on a dedicated KMS key.
+//
+// Purpose: Escrow items wrapped under the escrow CMK open only with that key and the same scope; an envelope made
+// by the runtime CMK, a different scope, or an unknown key is refused; configuration comes from AWS_* variables.
+// Inputs: t.
+// Outputs: None.
+func TestKMSEscrowWrapper(t *testing.T) {
+	fake, srv := newFakeFlociKMS("runtime-cmk")
+	defer srv.Close()
+	fake.mu.Lock()
+	fake.keys["escrow-cmk"] = bytes.Repeat([]byte{0x5e}, 32)
+	fake.aliases["alias/snapd-escrow"] = "escrow-cmk"
+	fake.mu.Unlock()
+	env := map[string]string{"SNAP_AWS_KMS_ENDPOINT": srv.URL, "AWS_REGION": "ap-southeast-3"}
+	w, err := provider.NewKMSEscrowWrapperFromEnv(func(k string) string { return env[k] }, "alias/snapd-escrow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	aad := []byte("snapd:escrow:v1|tenant=t1|cred=nobu|env=production|role=outbound_hmac|kv=kv-1")
+	blob, err := w.Wrap(ctx, aad, []byte("age-ciphertext"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(blob, []byte("age-ciphertext")) {
+		t.Fatal("inner ciphertext stored in the clear")
+	}
+	got, err := w.Unwrap(ctx, aad, blob)
+	if err != nil || string(got) != "age-ciphertext" {
+		t.Fatalf("unwrap: %q %v", got, err)
+	}
+	if _, err := w.Unwrap(ctx, []byte("snapd:escrow:v1|tenant=t2"), blob); err == nil {
+		t.Fatal("opened under another scope")
+	}
+	runtime, _ := provider.NewAWSKMSVault(provider.AWSKMSConfig{EndpointURL: srv.URL, KeyID: "runtime-cmk"})
+	sealed, err := runtime.ProvisionHMAC(ctx, provider.ProvisionHMACRequest{KeyID: "k", SecretBytes: []byte("9ef0539f-b84a-4dad-98ef-bb5686006fe9"), ScopeAAD: aad})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeBlob := sealed.EncryptedEnvelope
+	if _, err := w.Unwrap(ctx, aad, runtimeBlob); err == nil {
+		t.Fatal("escrow layer opened an envelope of the runtime key")
+	}
+	other, _ := provider.NewKMSEscrowWrapper(provider.AWSKMSConfig{EndpointURL: srv.URL, KeyID: "runtime-cmk"})
+	if _, err := other.Unwrap(ctx, aad, blob); err == nil {
+		t.Fatal("runtime key opened an escrow envelope")
+	}
+	missing, _ := provider.NewKMSEscrowWrapper(provider.AWSKMSConfig{EndpointURL: srv.URL, KeyID: "alias/missing"})
+	if _, err := missing.Wrap(ctx, aad, []byte("x")); err == nil {
+		t.Fatal("wrapped under an unknown key")
+	}
+	if _, err := provider.NewKMSEscrowWrapper(provider.AWSKMSConfig{KeyID: " "}); err == nil {
+		t.Fatal("empty key id accepted")
+	}
+}

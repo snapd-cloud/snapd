@@ -120,23 +120,61 @@ func TestLocalWrapperBindsScope(t *testing.T) {
 
 // TestFromEnvAndEdgeCases covers configuration parsing and defensive branches.
 //
-// Purpose: Both-or-neither escrow configuration, key decoding, zero recipients and malformed ciphertext.
+// Purpose: Escrow key source rules (local KEK or KMS key, never both, never the runtime key), key decoding, the
+// startup probe, zero recipients and malformed ciphertext.
 // Inputs: t (*testing.T).
 // Outputs: None.
 func TestFromEnvAndEdgeCases(t *testing.T) {
-	if w, s, err := escrow.FromEnv("", ""); w != nil || s != nil || err != nil {
-		t.Fatal("empty config should disable escrow")
-	}
 	hexKey := strings.Repeat("ab", 32)
 	b64Key := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-	for _, bad := range [][2]string{{hexKey, ""}, {"", hexKey}, {"zz", hexKey}, {hexKey, "short"}} {
-		if _, _, err := escrow.FromEnv(bad[0], bad[1]); err == nil {
-			t.Errorf("FromEnv(%q, %q) accepted", bad[0], bad[1])
+	local, _ := escrow.NewLocalWrapper("kms-stand-in", bytes.Repeat([]byte{9}, 32))
+	var asked string
+	kms := func(id string) (escrow.Wrapper, error) {
+		asked = id
+		if id == "broken" {
+			return nil, errors.New("no such key")
+		}
+		return local, nil
+	}
+	if w, s, err := escrow.FromEnv(escrow.EnvConfig{}, kms); w != nil || s != nil || err != nil {
+		t.Fatal("empty config should disable escrow")
+	}
+	for name, c := range map[string]escrow.EnvConfig{
+		"kek without signer":        {KEK: hexKey},
+		"kms without signer":        {KMSKeyID: "alias/escrow"},
+		"signer without key":        {SigningKey: hexKey},
+		"both key sources":          {KEK: hexKey, KMSKeyID: "alias/escrow", SigningKey: hexKey},
+		"bad kek":                   {KEK: "zz", SigningKey: hexKey},
+		"bad signer":                {KEK: hexKey, SigningKey: "short"},
+		"kms equals runtime key":    {KMSKeyID: "alias/snapd", RuntimeKMSKeyID: " alias/snapd ", SigningKey: hexKey},
+		"kms key the factory fails": {KMSKeyID: "broken", SigningKey: hexKey},
+	} {
+		if _, _, err := escrow.FromEnv(c, kms); err == nil {
+			t.Errorf("%s: accepted", name)
 		}
 	}
-	w, signer, err := escrow.FromEnv(" "+hexKey+" ", b64Key)
+	if _, _, err := escrow.FromEnv(escrow.EnvConfig{KMSKeyID: "alias/escrow", SigningKey: hexKey}, nil); err == nil {
+		t.Error("KMS key accepted without KMS access")
+	}
+	w, signer, err := escrow.FromEnv(escrow.EnvConfig{KEK: " " + hexKey + " ", SigningKey: b64Key}, kms)
 	if err != nil || w == nil || len(signer) != 64 {
-		t.Fatalf("FromEnv: %v", err)
+		t.Fatalf("local FromEnv: %v", err)
+	}
+	kw, _, err := escrow.FromEnv(escrow.EnvConfig{KMSKeyID: "alias/escrow", RuntimeKMSKeyID: "alias/snapd", SigningKey: hexKey}, kms)
+	if err != nil || kw != escrow.Wrapper(local) || asked != "alias/escrow" {
+		t.Fatalf("kms FromEnv: %v asked=%q", err, asked)
+	}
+	if err := escrow.Probe(t.Context(), w); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if err := escrow.Probe(t.Context(), failingWrapper{wrapErr: true}); err == nil {
+		t.Fatal("probe ignored a wrap failure")
+	}
+	if err := escrow.Probe(t.Context(), failingWrapper{}); err == nil {
+		t.Fatal("probe ignored an unwrap failure")
+	}
+	if err := escrow.Probe(t.Context(), failingWrapper{garble: true}); err == nil {
+		t.Fatal("probe ignored a changed round trip")
 	}
 	if _, err := escrow.Seal(escrow.Recipient{}, []byte("x")); !errors.Is(err, escrow.ErrNotConfigured) {
 		t.Fatalf("zero recipient: %v", err)
@@ -153,4 +191,31 @@ func TestFromEnvAndEdgeCases(t *testing.T) {
 	if _, err := w.Unwrap(ctx, nil, nil); err == nil {
 		t.Fatal("unwrap ignored canceled context")
 	}
+}
+
+// failingWrapper is a Wrapper that fails in a chosen way.
+type failingWrapper struct{ wrapErr, garble bool }
+
+// Wrap fails when wrapErr is set.
+//
+// Purpose: Probe failure paths.
+// Inputs: ctx, aad, inner.
+// Outputs: inner, or an error.
+func (f failingWrapper) Wrap(_ context.Context, _, inner []byte) ([]byte, error) {
+	if f.wrapErr {
+		return nil, errors.New("kms down")
+	}
+	return inner, nil
+}
+
+// Unwrap returns other bytes when garble is set, and fails otherwise.
+//
+// Purpose: Probe failure paths.
+// Inputs: ctx, aad, blob.
+// Outputs: Bytes or an error.
+func (f failingWrapper) Unwrap(_ context.Context, _, blob []byte) ([]byte, error) {
+	if f.garble {
+		return []byte("other"), nil
+	}
+	return nil, errors.New("access denied")
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,14 +68,16 @@ func TestConfigFromLookupAndDaemonRun(t *testing.T) {
 
 	kekHex := hex.EncodeToString(bytes.Repeat([]byte{0x44}, 32))
 	envMap := map[string]string{
-		"SNAP_DATABASE_URL":   appPGConnString,
-		"SNAP_KMS_MASTER_KEY": kekHex,
-		"SNAP_PRESETS_DIR":    filepath.Join("..", "..", "presets", "banks"),
-		"SNAP_HTTP_ADDR":      "127.0.0.1:0",
-		"SNAP_ADMIN_TOKEN":    "adm_boot_tok",
+		"SNAP_DATABASE_URL":       appPGConnString,
+		"SNAP_KMS_MASTER_KEY":     kekHex,
+		"SNAP_PRESETS_DIR":        filepath.Join("..", "..", "presets", "banks"),
+		"SNAP_HTTP_ADDR":          "127.0.0.1:0",
+		"SNAP_ADMIN_TOKEN":        "adm_boot_tok",
+		"SNAP_ESCROW_KEK":         hex.EncodeToString(bytes.Repeat([]byte{0x45}, 32)),
+		"SNAP_BUNDLE_SIGNING_KEY": hex.EncodeToString(bytes.Repeat([]byte{0x46}, 32)),
 	}
 	cfg, err := app.ConfigFromLookup(func(k string) string { return envMap[k] })
-	if err != nil {
+	if err != nil || cfg.Escrow == nil || cfg.BundleSigner == nil {
 		t.Fatalf("ConfigFromLookup failed: %v", err)
 	}
 
@@ -168,5 +171,53 @@ func TestBootstrapFailures(t *testing.T) {
 		if err := app.Run(t.Context(), cfg, nil); err == nil || strings.Contains(err.Error(), "listen") {
 			t.Fatalf("unexpected startup result: %v", err)
 		}
+	}
+}
+
+// TestEscrowKMSConfiguration covers SNAP_ESCROW_KMS_KEY_ID parsing and the startup probe.
+//
+// Purpose: A KMS escrow key must differ from the runtime key, conflicting settings are refused, and a daemon whose
+// escrow KMS key cannot wrap refuses to start instead of failing later on credential saves.
+// Inputs: t (*testing.T).
+// Outputs: None.
+func TestEscrowKMSConfiguration(t *testing.T) {
+	denied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"__type":"AccessDeniedException"}`))
+	}))
+	defer denied.Close()
+	base := map[string]string{
+		"SNAP_DATABASE_URL":       appPGConnString,
+		"SNAP_KMS_MASTER_KEY":     hex.EncodeToString(bytes.Repeat([]byte{0x44}, 32)),
+		"SNAP_KMS_KEY_ID":         "snapd-kek-v1",
+		"SNAP_BUNDLE_SIGNING_KEY": hex.EncodeToString(bytes.Repeat([]byte{0x46}, 32)),
+		"SNAP_ESCROW_KMS_KEY_ID":  "alias/snapd-escrow",
+		"SNAP_AWS_KMS_ENDPOINT":   denied.URL,
+		"SNAP_HTTP_ADDR":          "127.0.0.1:0",
+	}
+	lookup := func(over map[string]string) func(string) string {
+		return func(k string) string {
+			if v, ok := over[k]; ok {
+				return v
+			}
+			return base[k]
+		}
+	}
+	cfg, err := app.ConfigFromLookup(lookup(nil))
+	if err != nil || cfg.Escrow == nil {
+		t.Fatalf("kms escrow config: %v", err)
+	}
+	for name, over := range map[string]map[string]string{
+		"same key as runtime": {"SNAP_ESCROW_KMS_KEY_ID": "snapd-kek-v1"},
+		"both key sources":    {"SNAP_ESCROW_KEK": hex.EncodeToString(bytes.Repeat([]byte{0x45}, 32))},
+		"no signing key":      {"SNAP_BUNDLE_SIGNING_KEY": ""},
+		"bad kms endpoint":    {"SNAP_AWS_KMS_ENDPOINT": "://nope"},
+	} {
+		if _, err := app.ConfigFromLookup(lookup(over)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if err := app.Run(t.Context(), cfg, nil); err == nil || !strings.Contains(err.Error(), "escrow: probe") {
+		t.Fatalf("daemon started with an escrow key it cannot use: %v", err)
 	}
 }

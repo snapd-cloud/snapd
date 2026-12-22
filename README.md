@@ -194,7 +194,8 @@ SNAP_DATABASE_URL=postgres://... SNAP_KMS_MASTER_KEY=... ./bin/snapd-cli serve
 | `SNAP_ADMIN_TOKEN` | | | Bearer token for admin routes (always required for credential routes) |
 | `SNAP_ROTATION_GRACE_HOURS_SANDBOX` | | `24` | Default grace window (0-720 h) for Sandbox rotations of credentials without an override |
 | `SNAP_ROTATION_GRACE_HOURS_PRODUCTION` | | `24` | Same for Production |
-| `SNAP_ESCROW_KEK` | | | 32-byte escrow key (hex or base64), kept apart from `SNAP_KMS_MASTER_KEY`. Set it together with `SNAP_BUNDLE_SIGNING_KEY` to enable escrow |
+| `SNAP_ESCROW_KEK` | | | Local 32-byte escrow key (hex or base64), kept apart from `SNAP_KMS_MASTER_KEY`. Set it, or `SNAP_ESCROW_KMS_KEY_ID`, together with `SNAP_BUNDLE_SIGNING_KEY` to enable escrow |
+| `SNAP_ESCROW_KMS_KEY_ID` | | | AWS KMS key (id, ARN or alias) that wraps escrow items instead of `SNAP_ESCROW_KEK`. Must differ from `SNAP_KMS_KEY_ID`; uses the same `AWS_*` / `SNAP_AWS_KMS_ENDPOINT` settings. The daemon probes it at startup and refuses to start if it cannot wrap |
 | `SNAP_BUNDLE_SIGNING_KEY` | | | 32-byte Ed25519 seed (hex or base64) that signs export bundle manifests |
 
 ¹ Not needed when `SNAP_KMS_PROVIDER=aws-kms`. The standard AWS SDK environment is used instead.
@@ -204,7 +205,7 @@ SNAP_DATABASE_URL=postgres://... SNAP_KMS_MASTER_KEY=... ./bin/snapd-cli serve
 Without escrow, private keys and HMAC secrets can never leave snapd. With escrow you can still move a credential to another KMS, HSM or host, without involving the bank:
 
 1. Create a **Recovery Key** offline with `snapd-cli escrow keygen --out recovery.key` and register only its public recipient with `snapd-cli escrow set-recipient --recipient age1...`. snapd never receives the identity file.
-2. From then on every Client Secret and Callback Secret, and every RSA key generated with `"escrowOutboundRsa": true`, is sealed to the Recovery Key the moment it enters snapd (age X25519), then wrapped again under `SNAP_ESCROW_KEK`. RSA keys generated without it stay non-exportable for their whole life.
+2. From then on every Client Secret and Callback Secret, and every RSA key generated with `"escrowOutboundRsa": true`, is sealed to the Recovery Key the moment it enters snapd (age X25519), then wrapped again under the escrow key: `SNAP_ESCROW_KEK`, or a dedicated AWS KMS key named by `SNAP_ESCROW_KMS_KEY_ID` so the escrow key never exists outside KMS. RSA keys generated without it stay non-exportable for their whole life.
 3. `snapd-cli escrow export --credential NAME --env ENV --out bundle.snapd.tar` returns a signed bundle (`snapd.cloud/bundle/v1`): a manifest you can read, plus one age-encrypted file per item. Nothing in it is readable without the Recovery Key.
 4. `snapd-cli escrow open --bundle bundle.snapd.tar --identity recovery.key --signing-key BASE64 --out ./opened` checks the signature and every digest, then decrypts the files. Import them and delete the directory.
 

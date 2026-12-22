@@ -175,34 +175,92 @@ func ItemAAD(tenantID, credential, environment, keyRole, keyVersionID string) []
 	return fmt.Appendf(nil, "snapd:escrow:v1|tenant=%s|cred=%s|env=%s|role=%s|kv=%s", tenantID, credential, environment, keyRole, keyVersionID)
 }
 
-// FromEnv builds the escrow layer and bundle signer from SNAP_ESCROW_KEK and SNAP_BUNDLE_SIGNING_KEY.
+// EnvConfig is the escrow part of the deployment environment.
+type EnvConfig struct {
+	// KEK is SNAP_ESCROW_KEK: a local 32-byte escrow key (hex or base64).
+	KEK string
+	// KMSKeyID is SNAP_ESCROW_KMS_KEY_ID: a dedicated AWS KMS key that wraps escrow items instead of KEK.
+	KMSKeyID string
+	// SigningKey is SNAP_BUNDLE_SIGNING_KEY: a 32-byte Ed25519 seed (hex or base64).
+	SigningKey string
+	// RuntimeKMSKeyID is SNAP_KMS_KEY_ID; the escrow KMS key must be a different key.
+	RuntimeKMSKeyID string
+}
+
+// FromEnv builds the escrow layer and bundle signer from the deployment environment.
 //
-// Purpose: Boundary parser for immutable deployment configuration. Escrow is enabled only when both are set.
-// Inputs: kekRaw (32-byte key, 64-char hex or base64), signingRaw (32-byte Ed25519 seed, hex or base64).
-// Outputs: (nil, nil, nil) when both are empty; the wrapper and signer when both are valid; an error otherwise.
-func FromEnv(kekRaw, signingRaw string) (Wrapper, ed25519.PrivateKey, error) {
-	kekRaw, signingRaw = strings.TrimSpace(kekRaw), strings.TrimSpace(signingRaw)
-	if kekRaw == "" && signingRaw == "" {
+// Purpose: Boundary parser for immutable configuration. Escrow is on when a signing key and exactly one escrow key
+// source (local KEK or KMS key) are set, and off when none of them is. A KMS escrow key equal to the runtime key is
+// refused, so the key that signs traffic can never also unwrap escrow.
+// Inputs: c (raw values), kms (builds a Wrapper on a KMS key id; may be nil when KMS is not available).
+// Outputs: (nil, nil, nil) when escrow is off; the wrapper and signer when valid; an error otherwise.
+func FromEnv(c EnvConfig, kms func(keyID string) (Wrapper, error)) (Wrapper, ed25519.PrivateKey, error) {
+	kekRaw, kmsKey, signingRaw := strings.TrimSpace(c.KEK), strings.TrimSpace(c.KMSKeyID), strings.TrimSpace(c.SigningKey)
+	switch {
+	case kekRaw == "" && kmsKey == "" && signingRaw == "":
 		return nil, nil, nil
+	case kekRaw != "" && kmsKey != "":
+		return nil, nil, errors.New("escrow: set SNAP_ESCROW_KEK or SNAP_ESCROW_KMS_KEY_ID, not both")
+	case signingRaw == "" || (kekRaw == "" && kmsKey == ""):
+		return nil, nil, errors.New("escrow: set SNAP_BUNDLE_SIGNING_KEY together with SNAP_ESCROW_KEK or SNAP_ESCROW_KMS_KEY_ID, or none of them")
+	case kmsKey != "" && kmsKey == strings.TrimSpace(c.RuntimeKMSKeyID):
+		return nil, nil, errors.New("escrow: SNAP_ESCROW_KMS_KEY_ID must be a different KMS key from SNAP_KMS_KEY_ID")
+	case kmsKey != "" && kms == nil:
+		return nil, nil, errors.New("escrow: SNAP_ESCROW_KMS_KEY_ID needs AWS KMS access")
 	}
-	if kekRaw == "" || signingRaw == "" {
-		return nil, nil, errors.New("escrow: set both SNAP_ESCROW_KEK and SNAP_BUNDLE_SIGNING_KEY, or neither")
+	seed, err := decode32(signingRaw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("escrow: SNAP_BUNDLE_SIGNING_KEY: %w", err)
+	}
+	defer clear(seed)
+	signer := ed25519.NewKeyFromSeed(seed)
+	if kmsKey != "" {
+		w, err := kms(kmsKey)
+		if err != nil {
+			return nil, nil, fmt.Errorf("escrow: SNAP_ESCROW_KMS_KEY_ID: %w", err)
+		}
+		return w, signer, nil
 	}
 	kek, err := decode32(kekRaw)
 	if err != nil {
 		return nil, nil, fmt.Errorf("escrow: SNAP_ESCROW_KEK: %w", err)
 	}
 	defer clear(kek)
-	seed, err := decode32(signingRaw)
-	if err != nil {
-		return nil, nil, fmt.Errorf("escrow: SNAP_BUNDLE_SIGNING_KEY: %w", err)
-	}
-	defer clear(seed)
 	w, err := NewLocalWrapper("escrow-kek-v1", kek)
 	if err != nil {
 		return nil, nil, err
 	}
-	return w, ed25519.NewKeyFromSeed(seed), nil
+	return w, signer, nil
+}
+
+// Probe checks at startup that the escrow layer can wrap and unwrap.
+//
+// Purpose: A wrong or unreachable escrow KMS key must stop the daemon, not surface later as failed credential saves.
+// Inputs: ctx, w.
+// Outputs: nil, or the wrap/unwrap error.
+func Probe(ctx context.Context, w Wrapper) error {
+	aad := []byte("snapd:escrow:v1|probe")
+	blob, err := w.Wrap(ctx, aad, []byte("probe"))
+	if err != nil {
+		return fmt.Errorf("escrow: probe wrap: %w", err)
+	}
+	got, err := w.Unwrap(ctx, aad, blob)
+	if err != nil || string(got) != "probe" {
+		return fmt.Errorf("escrow: probe unwrap: %w", cmpErr(err))
+	}
+	return nil
+}
+
+// cmpErr returns err, or a mismatch error when the round trip returned different bytes.
+//
+// Purpose: Probe reports something meaningful in both failure cases.
+// Inputs: err.
+// Outputs: Non-nil error.
+func cmpErr(err error) error {
+	if err != nil {
+		return err
+	}
+	return errors.New("round trip returned different bytes")
 }
 
 // decode32 decodes a 32-byte key given as 64 hex characters or standard base64.
