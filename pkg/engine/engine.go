@@ -175,7 +175,7 @@ func (e *Engine) Vault() provider.EnvelopeProvider {
 	return e.vault
 }
 
-// HealthStatus aggregates PostgreSQL and KMS Vault readiness (`KMS SEALED`) for `/healthz`.
+// HealthStatus aggregates PostgreSQL and KMS Vault readiness (`KMS SEALED`) for `/healthz` and `/v1/health`.
 type HealthStatus struct {
 	Status   string                `json:"status"`
 	Database string                `json:"database"`

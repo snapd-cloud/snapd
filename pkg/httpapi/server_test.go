@@ -162,10 +162,18 @@ func TestHTTPAPIAdminPresetsConnectionsAndSDK(t *testing.T) {
 	const adminTok = "adm_secret_token_123"
 	srv := newTestHTTPServer(t, adminTok)
 
-	// 1. Healthz check (unauthenticated).
+	// 1. Healthz is public, so it says nothing about the database, the key vault or the master key.
 	code, body, _ := doHTTP(t, http.MethodGet, srv.URL+"/healthz", "", "", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), `"status":"ok"`) {
-		t.Fatalf("GET /healthz failed: code=%d body=%s", code, body)
+	if code != http.StatusOK || strings.TrimSpace(string(body)) != `{"status":"ok"}` {
+		t.Fatalf("GET /healthz must return only the status: code=%d body=%s", code, body)
+	}
+	code, body, _ = doHTTP(t, http.MethodGet, srv.URL+"/v1/health", "", "", nil)
+	if code != http.StatusUnauthorized || strings.Contains(string(body), "local-vault") {
+		t.Fatalf("GET /v1/health without the admin token: code=%d body=%s", code, body)
+	}
+	code, body, _ = doHTTP(t, http.MethodGet, srv.URL+"/v1/health", adminTok, "", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"database":"connected"`) || !strings.Contains(string(body), `"provider":"local-vault"`) {
+		t.Fatalf("GET /v1/health with the admin token: code=%d body=%s", code, body)
 	}
 
 	// 2. Public preset catalog discovery & YAML export.
@@ -481,9 +489,13 @@ func TestHTTPAPIErrorMappingsAndEdgePayloads(t *testing.T) {
 	unhealthySrv := httptest.NewServer(httpapi.NewServer(unhealthyEng, ""))
 	t.Cleanup(unhealthySrv.Close)
 
-	code, _, _ = doHTTP(t, http.MethodGet, unhealthySrv.URL+"/healthz", "", "", nil)
-	if code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 from /healthz when DB pool is closed, got %d", code)
+	code, body, _ := doHTTP(t, http.MethodGet, unhealthySrv.URL+"/healthz", "", "", nil)
+	if code != http.StatusServiceUnavailable || !strings.Contains(string(body), `"PROVIDER_UNAVAILABLE"`) || strings.Contains(string(body), "database") {
+		t.Fatalf("expected 503 from /healthz without the cause when DB pool is closed, got %d %s", code, body)
+	}
+	code, body, _ = doHTTP(t, http.MethodGet, unhealthySrv.URL+"/v1/health", "", "", nil)
+	if code != http.StatusServiceUnavailable || !strings.Contains(string(body), "database unhealthy") {
+		t.Fatalf("expected 503 from /v1/health naming the cause, got %d %s", code, body)
 	}
 	code, _, _ = doHTTP(t, http.MethodGet, unhealthySrv.URL+"/v1/presets", "", "", nil)
 	if code != http.StatusServiceUnavailable {
