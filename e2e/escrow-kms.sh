@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # escrow-kms.sh: escrow on AWS KMS end to end, using the Floci emulator (floci/floci), PostgreSQL, the real
 # `snapd-cli serve` daemon and the `snapd-cli escrow` CLI. Proves the escrow layer runs on its own CMK, separate from
-# the runtime CMK, and that misconfiguration stops the daemon. Needs docker, go, jq, openssl and curl.
+# the runtime CMK, that bundle manifests are signed by a KMS Ed25519 key, and that misconfiguration stops the daemon. Needs docker, go, jq, openssl and curl.
 # Run on a remote VM (modalbox), never on a laptop:  bash e2e/escrow-kms.sh [evidence-dir]
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -18,14 +18,18 @@ kms() { curl -fsS http://localhost:4566/ -H "X-Amz-Target: TrentService.$1" -H '
 RUNTIME=$(kms CreateKey '{"Description":"snapd runtime"}' | jq -r .KeyMetadata.KeyId)
 ESCROW=$(kms CreateKey '{"Description":"snapd escrow"}' | jq -r .KeyMetadata.KeyId)
 kms CreateAlias "{\"AliasName\":\"alias/snapd-escrow\",\"TargetKeyId\":\"$ESCROW\"}" >/dev/null
-echo "runtime=$RUNTIME escrow=$ESCROW" > $EV/keys.txt
+SIGNING=$(kms CreateKey '{"Description":"snapd bundle signing","KeySpec":"ECC_NIST_EDWARDS25519","KeyUsage":"SIGN_VERIFY"}' | jq -r .KeyMetadata.KeyId)
+KMS_PUB=$(kms GetPublicKey "{\"KeyId\":\"$SIGNING\"}" | jq -r .PublicKey | base64 -d | tail -c 32 | base64)
+echo "runtime=$RUNTIME escrow=$ESCROW signing=$SIGNING" > $EV/keys.txt
 go build -o /tmp/snapd-cli ./cmd/snapd-cli || exit 1
 export SNAP_DATABASE_URL="postgres://postgres:pw@localhost:55432/snapd?sslmode=disable" SNAP_KMS_PROVIDER=aws-kms SNAP_KMS_KEY_ID=$RUNTIME \
   SNAP_AWS_KMS_ENDPOINT=http://localhost:4566 AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
   SNAP_ADMIN_TOKEN=adm-e2e SNAP_HTTP_ADDR=127.0.0.1:18080 SNAP_PRESETS_DIR=presets/banks \
-  SNAP_BUNDLE_SIGNING_KEY=$(openssl rand -hex 32)
+  SNAP_BUNDLE_SIGNING_KMS_KEY_ID=$SIGNING
 
 SNAP_ESCROW_KMS_KEY_ID=$RUNTIME timeout 20 /tmp/snapd-cli serve > $EV/same-key.log 2>&1; grep -q "different KMS key" $EV/same-key.log; check "daemon refuses an escrow key equal to the runtime key" $?
+SNAP_ESCROW_KMS_KEY_ID=alias/snapd-escrow SNAP_BUNDLE_SIGNING_KMS_KEY_ID=$RUNTIME timeout 20 /tmp/snapd-cli serve > $EV/same-signing-key.log 2>&1; grep -q "different KMS keys" $EV/same-signing-key.log; check "daemon refuses a signing key equal to the runtime key" $?
+SNAP_ESCROW_KMS_KEY_ID=alias/snapd-escrow SNAP_BUNDLE_SIGNING_KMS_KEY_ID=$ESCROW timeout 30 /tmp/snapd-cli serve > $EV/wrong-signing-key.log 2>&1; grep -q "escrow: probe" $EV/wrong-signing-key.log; check "daemon refuses a signing key that cannot sign Ed25519" $?
 SNAP_ESCROW_KMS_KEY_ID=alias/does-not-exist timeout 30 /tmp/snapd-cli serve > $EV/missing-key.log 2>&1; grep -q "escrow: probe" $EV/missing-key.log; check "daemon refuses to start when the escrow KMS key cannot wrap" $?
 
 SNAP_ESCROW_KMS_KEY_ID=alias/snapd-escrow /tmp/snapd-cli serve > $EV/serve.log 2>&1 &
@@ -40,6 +44,7 @@ curl -fsS "${A[@]}" -X POST $SNAP_BASE_URL/v1/credentials -d '{"name":"nobu-kms"
 BANKPUB=$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null | openssl pkey -pubout | jq -Rs .)
 curl -fsS "${A[@]}" -X PUT $SNAP_BASE_URL/v1/credentials/nobu-kms/env/production -d "{\"outboundBaseUrl\":\"https://api.nobu.test\",\"outboundClientKey\":\"ck\",\"outboundClientSecret\":\"9ef0539f-b84a-4dad-98ef-bb5686006fe9\",\"inboundCallbackSecret\":\"11111111-2222-3333-4444-555555555555\",\"bankPublicKeyPem\":$BANKPUB,\"generateOutboundRsa\":true,\"escrowOutboundRsa\":true}" > configure.json; check "production configured with an Escrow-mode RSA key" $?
 /tmp/snapd-cli escrow status > status.json
+[ "$(jq -r .bundleSigningKey status.json)" = "$KMS_PUB" ]; check "bundle signing key is the KMS Ed25519 public key" $?
 [ "$(jq '.coverage[0].sealed' status.json)" = "3" ]; check "3/3 secrets sealed through KMS" $? "$(jq -c .coverage status.json)"
 KEKS=$(docker exec kms-e2e-pg psql -U postgres -d snapd -At -c "SELECT DISTINCT convert_from(wrapped_ciphertext,'UTF8')::json->>'kekId' FROM escrow_items")
 echo "$KEKS" > escrow-kek-ids.txt
@@ -56,6 +61,7 @@ SIGNED=$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer adm-e2
 [ "$SIGNED" = "200" ]; check "daemon still serves with both CMKs" $?
 grep -q "9ef0539f" $EV/serve.log; [ $? -ne 0 ]; check "secret never in the daemon log" $?
 cnt=$(docker logs kms-e2e-floci 2>&1 | grep -c "kms action: Decrypt"); [ "$cnt" -gt 0 ]; check "export unwrapped escrow DEKs through Floci KMS Decrypt" $? "$cnt Decrypt calls"
+scnt=$(docker logs kms-e2e-floci 2>&1 | grep -c "kms action: Sign"); [ "$scnt" -gt 0 ]; check "manifest signed inside KMS" $? "$scnt Sign calls"
 rm -rf opened recovery.key
 kill $SERVE; docker logs kms-e2e-floci > $EV/floci.log 2>&1; docker rm -f kms-e2e-floci kms-e2e-pg >/dev/null
 echo "RESULT: $([ $fail = 0 ] && echo PASS || echo FAIL) ($pass passed, $fail failed)" | tee -a $EV/checks.txt

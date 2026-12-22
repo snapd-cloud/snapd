@@ -194,9 +194,10 @@ SNAP_DATABASE_URL=postgres://... SNAP_KMS_MASTER_KEY=... ./bin/snapd-cli serve
 | `SNAP_ADMIN_TOKEN` | | | Bearer token for admin routes (always required for credential routes) |
 | `SNAP_ROTATION_GRACE_HOURS_SANDBOX` | | `24` | Default grace window (0-720 h) for Sandbox rotations of credentials without an override |
 | `SNAP_ROTATION_GRACE_HOURS_PRODUCTION` | | `24` | Same for Production |
-| `SNAP_ESCROW_KEK` | | | Local 32-byte escrow key (hex or base64), kept apart from `SNAP_KMS_MASTER_KEY`. Set it, or `SNAP_ESCROW_KMS_KEY_ID`, together with `SNAP_BUNDLE_SIGNING_KEY` to enable escrow |
+| `SNAP_ESCROW_KEK` | | | Local 32-byte escrow key (hex or base64), kept apart from `SNAP_KMS_MASTER_KEY`. Set it, or `SNAP_ESCROW_KMS_KEY_ID`, together with `SNAP_BUNDLE_SIGNING_KEY` or `SNAP_BUNDLE_SIGNING_KMS_KEY_ID` to enable escrow |
 | `SNAP_ESCROW_KMS_KEY_ID` | | | AWS KMS key (id, ARN or alias) that wraps escrow items instead of `SNAP_ESCROW_KEK`. Must differ from `SNAP_KMS_KEY_ID`; uses the same `AWS_*` / `SNAP_AWS_KMS_ENDPOINT` settings. The daemon probes it at startup and refuses to start if it cannot wrap |
 | `SNAP_BUNDLE_SIGNING_KEY` | | | 32-byte Ed25519 seed (hex or base64) that signs export bundle manifests |
+| `SNAP_BUNDLE_SIGNING_KMS_KEY_ID` | | | AWS KMS Ed25519 key (`ECC_NIST_EDWARDS25519`, `SIGN_VERIFY`) that signs manifests instead of `SNAP_BUNDLE_SIGNING_KEY`, so the signing key never leaves KMS. Must differ from `SNAP_KMS_KEY_ID`; probed at startup |
 
 ¹ Not needed when `SNAP_KMS_PROVIDER=aws-kms`. The standard AWS SDK environment is used instead.
 

@@ -3,7 +3,6 @@ package app
 import (
 	"cmp"
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net"
@@ -35,7 +34,7 @@ type EnvConfig struct {
 	// Escrow and BundleSigner come from SNAP_ESCROW_KEK or SNAP_ESCROW_KMS_KEY_ID, plus SNAP_BUNDLE_SIGNING_KEY;
 	// nil disables escrow. Run probes the escrow layer before serving.
 	Escrow       escrow.Wrapper
-	BundleSigner ed25519.PrivateKey
+	BundleSigner escrow.Signer
 }
 
 // ConfigFromLookup parses immutable `SNAP_*` daemon settings using the provided environment lookup function.
@@ -70,8 +69,12 @@ func ConfigFromLookup(getenv func(string) string) (EnvConfig, error) {
 		KEK:             getenv("SNAP_ESCROW_KEK"),
 		KMSKeyID:        getenv("SNAP_ESCROW_KMS_KEY_ID"),
 		SigningKey:      getenv("SNAP_BUNDLE_SIGNING_KEY"),
+		SigningKMSKeyID: getenv("SNAP_BUNDLE_SIGNING_KMS_KEY_ID"),
 		RuntimeKMSKeyID: cfg.KMSKeyID,
-	}, func(keyID string) (escrow.Wrapper, error) { return provider.NewKMSEscrowWrapperFromEnv(getenv, keyID) })
+	}, &escrow.KMS{
+		Wrapper: func(keyID string) (escrow.Wrapper, error) { return provider.NewKMSEscrowWrapperFromEnv(getenv, keyID) },
+		Signer:  func(keyID string) (escrow.Signer, error) { return provider.NewKMSBundleSignerFromEnv(getenv, keyID) },
+	})
 	if err != nil {
 		return EnvConfig{}, err
 	}
@@ -140,7 +143,7 @@ func Run(ctx context.Context, cfg EnvConfig, readyAddrCh chan<- string) error {
 	}
 
 	if cfg.Escrow != nil {
-		if err := escrow.Probe(ctx, cfg.Escrow); err != nil {
+		if err := escrow.Probe(ctx, cfg.Escrow, cfg.BundleSigner); err != nil {
 			return err
 		}
 	}

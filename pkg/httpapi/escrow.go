@@ -25,9 +25,13 @@ type escrowStatus struct {
 // Outputs: HTTP 200 escrowStatus JSON, or an error.
 func (s *Server) handleEscrowStatus(w http.ResponseWriter, r *http.Request) {
 	out := escrowStatus{Coverage: []engine.EscrowCoverage{}}
-	verifier, err := s.engine.BundleVerifier()
-	if errors.Is(err, engine.ErrEscrowDisabled) {
+	if !s.engine.EscrowEnabled() {
 		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	verifier, err := s.engine.BundleVerifier(r.Context())
+	if err != nil {
+		writeError(w, err)
 		return
 	}
 	out.Enabled, out.BundleSigningKey = true, base64.StdEncoding.EncodeToString(verifier)

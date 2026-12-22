@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -131,9 +132,9 @@ type Opened struct {
 // BuildBundle encrypts public items, signs the manifest and writes the tar.
 //
 // Purpose: Export worker step; it never sees a secret in plaintext because secrets arrive already sealed.
-// Inputs: c (contents; items sorted by path in the output), signer (Ed25519 bundle signing key).
-// Outputs: Bundle bytes, or ErrInvalidBundle / encryption errors.
-func BuildBundle(c BundleContents, signer ed25519.PrivateKey) ([]byte, error) {
+// Inputs: ctx, c (contents; items sorted by path in the output), signer (Ed25519 bundle signer, local or KMS).
+// Outputs: Bundle bytes, or ErrInvalidBundle / encryption / signing errors.
+func BuildBundle(ctx context.Context, c BundleContents, signer Signer) ([]byte, error) {
 	if err := validateContents(c); err != nil {
 		return nil, err
 	}
@@ -161,12 +162,16 @@ func BuildBundle(c BundleContents, signer ed25519.PrivateKey) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	sig, err := signer.Sign(ctx, manifest)
+	if err != nil {
+		return nil, err
+	}
 	var out bytes.Buffer
 	tw := tar.NewWriter(&out)
 	entries := []struct {
 		name string
 		body []byte
-	}{{"manifest.json", manifest}, {"manifest.sig", ed25519.Sign(signer, manifest)}}
+	}{{"manifest.json", manifest}, {"manifest.sig", sig}}
 	for i, it := range m.Items {
 		entries = append(entries, struct {
 			name string

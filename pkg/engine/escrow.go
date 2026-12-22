@@ -120,14 +120,21 @@ func (e *Engine) RecoveryRecipient(ctx context.Context) (store.EscrowRecipientRe
 // BundleVerifier returns the public key that verifies export bundle manifests.
 //
 // Purpose: Served to the vault and the CLI so they can check a bundle came from this snapd.
-// Inputs: None.
-// Outputs: Ed25519 public key, or ErrEscrowDisabled.
-func (e *Engine) BundleVerifier() (ed25519.PublicKey, error) {
+// Inputs: ctx.
+// Outputs: Ed25519 public key, ErrEscrowDisabled, or a KMS error.
+func (e *Engine) BundleVerifier(ctx context.Context) (ed25519.PublicKey, error) {
 	if e.signer == nil {
 		return nil, ErrEscrowDisabled
 	}
-	return e.signer.Public().(ed25519.PublicKey), nil
+	return e.signer.Public(ctx)
 }
+
+// EscrowEnabled reports whether this daemon can seal and export.
+//
+// Purpose: Cheap check for status screens that must not call a KMS.
+// Inputs: None.
+// Outputs: true when an escrow layer and a signer are configured.
+func (e *Engine) EscrowEnabled() bool { return e.escrow != nil && e.signer != nil }
 
 // EscrowCoverage reports, per credential environment, how many secrets of the ACTIVE version are sealed to the
 // current Recovery Key.
@@ -291,11 +298,14 @@ func (e *Engine) ExportBundle(ctx context.Context, name, env string, req ExportB
 		return nil, escrow.Manifest{}, err
 	}
 	contents.Items = append(contents.Items, escrow.BundleItem{Path: escrow.PathConnections, Plain: conns})
-	raw, err := escrow.BuildBundle(contents, e.signer)
+	raw, err := escrow.BuildBundle(ctx, contents, e.signer)
 	if err != nil {
 		return nil, escrow.Manifest{}, err
 	}
-	verifier, _ := e.BundleVerifier()
+	verifier, err := e.BundleVerifier(ctx)
+	if err != nil {
+		return nil, escrow.Manifest{}, err
+	}
 	m, err := escrow.ReadManifest(bytes.NewReader(raw), verifier)
 	if err != nil {
 		return nil, escrow.Manifest{}, err

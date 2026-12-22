@@ -208,14 +208,19 @@ func TestEscrowKMSConfiguration(t *testing.T) {
 		t.Fatalf("kms escrow config: %v", err)
 	}
 	for name, over := range map[string]map[string]string{
-		"same key as runtime": {"SNAP_ESCROW_KMS_KEY_ID": "snapd-kek-v1"},
-		"both key sources":    {"SNAP_ESCROW_KEK": hex.EncodeToString(bytes.Repeat([]byte{0x45}, 32))},
-		"no signing key":      {"SNAP_BUNDLE_SIGNING_KEY": ""},
-		"bad kms endpoint":    {"SNAP_AWS_KMS_ENDPOINT": "://nope"},
+		"same key as runtime":  {"SNAP_ESCROW_KMS_KEY_ID": "snapd-kek-v1"},
+		"both key sources":     {"SNAP_ESCROW_KEK": hex.EncodeToString(bytes.Repeat([]byte{0x45}, 32))},
+		"no signing key":       {"SNAP_BUNDLE_SIGNING_KEY": ""},
+		"bad kms endpoint":     {"SNAP_AWS_KMS_ENDPOINT": "://nope"},
+		"bad signing endpoint": {"SNAP_BUNDLE_SIGNING_KEY": "", "SNAP_BUNDLE_SIGNING_KMS_KEY_ID": "alias/sign", "SNAP_AWS_KMS_ENDPOINT": "://nope"},
 	} {
 		if _, err := app.ConfigFromLookup(lookup(over)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	kmsSigned, err := app.ConfigFromLookup(lookup(map[string]string{"SNAP_BUNDLE_SIGNING_KEY": "", "SNAP_BUNDLE_SIGNING_KMS_KEY_ID": "alias/sign"}))
+	if err != nil || kmsSigned.BundleSigner == nil {
+		t.Fatalf("kms signing config: %v", err)
 	}
 	if err := app.Run(t.Context(), cfg, nil); err == nil || !strings.Contains(err.Error(), "escrow: probe") {
 		t.Fatalf("daemon started with an escrow key it cannot use: %v", err)

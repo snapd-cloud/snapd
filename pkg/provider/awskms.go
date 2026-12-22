@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -167,6 +170,89 @@ func NewKMSEscrowWrapper(cfg AWSKMSConfig) (*KMSEscrowWrapper, error) {
 // Outputs: *KMSEscrowWrapper, or an error.
 func NewKMSEscrowWrapperFromEnv(getenv func(string) string, keyID string) (*KMSEscrowWrapper, error) {
 	return NewKMSEscrowWrapper(awsKMSConfigFromEnv(getenv, keyID))
+}
+
+// KMSBundleSigner signs export bundle manifests with an AWS KMS Ed25519 key (ECC_NIST_EDWARDS25519), so the bundle
+// signing key never exists outside KMS.
+type KMSBundleSigner struct {
+	vault *AWSKMSVault
+
+	mu  sync.Mutex
+	pub ed25519.PublicKey
+}
+
+// NewKMSBundleSigner builds a signer on an AWS KMS Ed25519 key.
+//
+// Purpose: SNAP_BUNDLE_SIGNING_KMS_KEY_ID replaces the local SNAP_BUNDLE_SIGNING_KEY.
+// Inputs: cfg (endpoint, region, credentials; KeyID is the SIGN_VERIFY Ed25519 key).
+// Outputs: *KMSBundleSigner, or an error for an empty key id or invalid endpoint.
+func NewKMSBundleSigner(cfg AWSKMSConfig) (*KMSBundleSigner, error) {
+	v, err := NewAWSKMSVault(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &KMSBundleSigner{vault: v}, nil
+}
+
+// NewKMSBundleSignerFromEnv builds the KMS bundle signer from the same AWS_* environment as the runtime vault.
+//
+// Purpose: snapd-cli serve bootstrap for SNAP_BUNDLE_SIGNING_KMS_KEY_ID.
+// Inputs: getenv, keyID.
+// Outputs: *KMSBundleSigner, or an error.
+func NewKMSBundleSignerFromEnv(getenv func(string) string, keyID string) (*KMSBundleSigner, error) {
+	return NewKMSBundleSigner(awsKMSConfigFromEnv(getenv, keyID))
+}
+
+// Sign signs msg with TrentService.Sign (ED25519_SHA_512, RAW: standard Ed25519 over the message).
+//
+// Purpose: escrow.Signer implementation.
+// Inputs: ctx, msg (manifest bytes).
+// Outputs: 64-byte signature, or a KMS error.
+func (s *KMSBundleSigner) Sign(ctx context.Context, msg []byte) ([]byte, error) {
+	var resp struct {
+		Signature string `json:"Signature"`
+	}
+	if err := s.vault.callTrent(ctx, "TrentService.Sign", map[string]any{
+		"KeyId": s.vault.keyID, "Message": base64.StdEncoding.EncodeToString(msg),
+		"MessageType": "RAW", "SigningAlgorithm": "ED25519_SHA_512",
+	}, &resp); err != nil {
+		return nil, err
+	}
+	sig, err := base64.StdEncoding.DecodeString(resp.Signature)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return nil, errors.New("provider: aws kms returned an invalid Ed25519 signature")
+	}
+	return sig, nil
+}
+
+// Public returns the key's Ed25519 public key, fetched once with TrentService.GetPublicKey.
+//
+// Purpose: escrow.Signer implementation; status screens and the vault verify bundles with it.
+// Inputs: ctx.
+// Outputs: Ed25519 public key, or a KMS or parse error.
+func (s *KMSBundleSigner) Public(ctx context.Context) (ed25519.PublicKey, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pub != nil {
+		return s.pub, nil
+	}
+	var resp struct {
+		PublicKey string `json:"PublicKey"`
+	}
+	if err := s.vault.callTrent(ctx, "TrentService.GetPublicKey", map[string]any{"KeyId": s.vault.keyID}, &resp); err != nil {
+		return nil, err
+	}
+	der, err := base64.StdEncoding.DecodeString(resp.PublicKey)
+	if err != nil {
+		return nil, errors.New("provider: aws kms returned an invalid public key")
+	}
+	parsed, err := x509.ParsePKIXPublicKey(der)
+	pub, ok := parsed.(ed25519.PublicKey)
+	if err != nil || !ok {
+		return nil, errors.New("provider: bundle signing key is not an Ed25519 key")
+	}
+	s.pub = pub
+	return pub, nil
 }
 
 // Wrap seals an inner escrow ciphertext under the escrow CMK.

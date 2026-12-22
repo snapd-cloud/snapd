@@ -52,7 +52,7 @@ func sampleContents(t *testing.T, rcpt escrow.Recipient) escrow.BundleContents {
 func TestBundleRoundTrip(t *testing.T) {
 	id, rcpt := newIdentity(t)
 	pub, priv, _ := ed25519.GenerateKey(nil)
-	raw, err := escrow.BuildBundle(sampleContents(t, rcpt), priv)
+	raw, err := escrow.BuildBundle(t.Context(), sampleContents(t, rcpt), escrow.NewLocalSigner(priv))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestBundleRoundTrip(t *testing.T) {
 func TestBundleRejectsTampering(t *testing.T) {
 	id, rcpt := newIdentity(t)
 	pub, priv, _ := ed25519.GenerateKey(nil)
-	raw, err := escrow.BuildBundle(sampleContents(t, rcpt), priv)
+	raw, err := escrow.BuildBundle(t.Context(), sampleContents(t, rcpt), escrow.NewLocalSigner(priv))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestBuildBundleValidatesContents(t *testing.T) {
 	for name, mutate := range cases {
 		c := sampleContents(t, rcpt)
 		mutate(&c)
-		if _, err := escrow.BuildBundle(c, priv); !errors.Is(err, escrow.ErrInvalidBundle) {
+		if _, err := escrow.BuildBundle(t.Context(), c, escrow.NewLocalSigner(priv)); !errors.Is(err, escrow.ErrInvalidBundle) {
 			t.Errorf("%s: err = %v, want ErrInvalidBundle", name, err)
 		}
 	}
@@ -184,7 +184,7 @@ func rewriteEntry(t *testing.T, raw []byte, name string, edit func([]byte) []byt
 func TestReadBundleRejectsMalformedArchives(t *testing.T) {
 	id, rcpt := newIdentity(t)
 	pub, priv, _ := ed25519.GenerateKey(nil)
-	raw, err := escrow.BuildBundle(sampleContents(t, rcpt), priv)
+	raw, err := escrow.BuildBundle(t.Context(), sampleContents(t, rcpt), escrow.NewLocalSigner(priv))
 	if err != nil {
 		t.Fatal(err)
 	}

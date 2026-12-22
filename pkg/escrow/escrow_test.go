@@ -3,6 +3,7 @@ package escrow_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -120,61 +121,91 @@ func TestLocalWrapperBindsScope(t *testing.T) {
 
 // TestFromEnvAndEdgeCases covers configuration parsing and defensive branches.
 //
-// Purpose: Escrow key source rules (local KEK or KMS key, never both, never the runtime key), key decoding, the
-// startup probe, zero recipients and malformed ciphertext.
+// Purpose: Exactly one escrow key source and one signing source, never a KMS key equal to the runtime key, key
+// decoding, the startup probe (wrap, unwrap, sign, verify), zero recipients and malformed ciphertext.
 // Inputs: t (*testing.T).
 // Outputs: None.
 func TestFromEnvAndEdgeCases(t *testing.T) {
 	hexKey := strings.Repeat("ab", 32)
 	b64Key := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	local, _ := escrow.NewLocalWrapper("kms-stand-in", bytes.Repeat([]byte{9}, 32))
-	var asked string
-	kms := func(id string) (escrow.Wrapper, error) {
-		asked = id
-		if id == "broken" {
-			return nil, errors.New("no such key")
-		}
-		return local, nil
+	_, kmsPriv, _ := ed25519.GenerateKey(nil)
+	kmsSigner := escrow.NewLocalSigner(kmsPriv)
+	var asked []string
+	kms := &escrow.KMS{
+		Wrapper: func(id string) (escrow.Wrapper, error) {
+			asked = append(asked, "wrap:"+id)
+			if id == "broken" {
+				return nil, errors.New("no such key")
+			}
+			return local, nil
+		},
+		Signer: func(id string) (escrow.Signer, error) {
+			asked = append(asked, "sign:"+id)
+			if id == "broken" {
+				return nil, errors.New("no such key")
+			}
+			return kmsSigner, nil
+		},
 	}
 	if w, s, err := escrow.FromEnv(escrow.EnvConfig{}, kms); w != nil || s != nil || err != nil {
 		t.Fatal("empty config should disable escrow")
 	}
 	for name, c := range map[string]escrow.EnvConfig{
-		"kek without signer":        {KEK: hexKey},
-		"kms without signer":        {KMSKeyID: "alias/escrow"},
-		"signer without key":        {SigningKey: hexKey},
-		"both key sources":          {KEK: hexKey, KMSKeyID: "alias/escrow", SigningKey: hexKey},
-		"bad kek":                   {KEK: "zz", SigningKey: hexKey},
-		"bad signer":                {KEK: hexKey, SigningKey: "short"},
-		"kms equals runtime key":    {KMSKeyID: "alias/snapd", RuntimeKMSKeyID: " alias/snapd ", SigningKey: hexKey},
-		"kms key the factory fails": {KMSKeyID: "broken", SigningKey: hexKey},
+		"kek without signer":         {KEK: hexKey},
+		"kms without signer":         {KMSKeyID: "alias/escrow"},
+		"signer without key":         {SigningKey: hexKey},
+		"kms signer without key":     {SigningKMSKeyID: "alias/sign"},
+		"both key sources":           {KEK: hexKey, KMSKeyID: "alias/escrow", SigningKey: hexKey},
+		"both signing sources":       {KEK: hexKey, SigningKey: hexKey, SigningKMSKeyID: "alias/sign"},
+		"bad kek":                    {KEK: "zz", SigningKey: hexKey},
+		"bad signer":                 {KEK: hexKey, SigningKey: "short"},
+		"escrow kms equals runtime":  {KMSKeyID: "alias/snapd", RuntimeKMSKeyID: " alias/snapd ", SigningKey: hexKey},
+		"signing kms equals runtime": {KEK: hexKey, SigningKMSKeyID: "alias/snapd", RuntimeKMSKeyID: "alias/snapd"},
+		"escrow kms factory fails":   {KMSKeyID: "broken", SigningKey: hexKey},
+		"signing kms factory fails":  {KEK: hexKey, SigningKMSKeyID: "broken"},
 	} {
 		if _, _, err := escrow.FromEnv(c, kms); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	if _, _, err := escrow.FromEnv(escrow.EnvConfig{KMSKeyID: "alias/escrow", SigningKey: hexKey}, nil); err == nil {
-		t.Error("KMS key accepted without KMS access")
+	for _, k := range []*escrow.KMS{nil, {Signer: kms.Signer}, {Wrapper: kms.Wrapper}} {
+		if _, _, err := escrow.FromEnv(escrow.EnvConfig{KMSKeyID: "alias/escrow", SigningKMSKeyID: "alias/sign"}, k); err == nil {
+			t.Error("KMS keys accepted without the matching KMS constructor")
+		}
 	}
 	w, signer, err := escrow.FromEnv(escrow.EnvConfig{KEK: " " + hexKey + " ", SigningKey: b64Key}, kms)
-	if err != nil || w == nil || len(signer) != 64 {
+	if err != nil || w == nil || signer == nil {
 		t.Fatalf("local FromEnv: %v", err)
 	}
-	kw, _, err := escrow.FromEnv(escrow.EnvConfig{KMSKeyID: "alias/escrow", RuntimeKMSKeyID: "alias/snapd", SigningKey: hexKey}, kms)
-	if err != nil || kw != escrow.Wrapper(local) || asked != "alias/escrow" {
-		t.Fatalf("kms FromEnv: %v asked=%q", err, asked)
+	asked = nil
+	kw, ks, err := escrow.FromEnv(escrow.EnvConfig{KMSKeyID: "alias/escrow", SigningKMSKeyID: "alias/sign", RuntimeKMSKeyID: "alias/snapd"}, kms)
+	if err != nil || kw != escrow.Wrapper(local) || ks != escrow.Signer(kmsSigner) || strings.Join(asked, ",") != "sign:alias/sign,wrap:alias/escrow" {
+		t.Fatalf("kms FromEnv: %v asked=%v", err, asked)
 	}
-	if err := escrow.Probe(t.Context(), w); err != nil {
+	ctx := t.Context()
+	if err := escrow.Probe(ctx, w, signer); err != nil {
 		t.Fatalf("probe: %v", err)
 	}
-	if err := escrow.Probe(t.Context(), failingWrapper{wrapErr: true}); err == nil {
-		t.Fatal("probe ignored a wrap failure")
+	for name, c := range map[string]struct {
+		w escrow.Wrapper
+		s escrow.Signer
+	}{
+		"wrap fails":         {failingWrapper{wrapErr: true}, signer},
+		"unwrap fails":       {failingWrapper{}, signer},
+		"round trip changes": {failingWrapper{garble: true}, signer},
+		"sign fails":         {w, failingSigner{signErr: true}},
+		"public key fails":   {w, failingSigner{}},
+		"signature mismatch": {w, failingSigner{wrongKey: true}},
+	} {
+		if err := escrow.Probe(ctx, c.w, c.s); err == nil {
+			t.Errorf("probe ignored: %s", name)
+		}
 	}
-	if err := escrow.Probe(t.Context(), failingWrapper{}); err == nil {
-		t.Fatal("probe ignored an unwrap failure")
-	}
-	if err := escrow.Probe(t.Context(), failingWrapper{garble: true}); err == nil {
-		t.Fatal("probe ignored a changed round trip")
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := signer.Sign(cancelled, []byte("x")); err == nil {
+		t.Fatal("local signer ignored a canceled context")
 	}
 	if _, err := escrow.Seal(escrow.Recipient{}, []byte("x")); !errors.Is(err, escrow.ErrNotConfigured) {
 		t.Fatalf("zero recipient: %v", err)
@@ -183,12 +214,10 @@ func TestFromEnvAndEdgeCases(t *testing.T) {
 	if _, err := escrow.OpenItem(id, []byte("not age")); err == nil || errors.Is(err, escrow.ErrWrongRecoveryKey) {
 		t.Fatalf("garbage ciphertext: %v", err)
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := w.Wrap(ctx, nil, nil); err == nil {
+	if _, err := w.Wrap(cancelled, nil, nil); err == nil {
 		t.Fatal("wrap ignored canceled context")
 	}
-	if _, err := w.Unwrap(ctx, nil, nil); err == nil {
+	if _, err := w.Unwrap(cancelled, nil, nil); err == nil {
 		t.Fatal("unwrap ignored canceled context")
 	}
 }
@@ -216,6 +245,35 @@ func (f failingWrapper) Wrap(_ context.Context, _, inner []byte) ([]byte, error)
 func (f failingWrapper) Unwrap(_ context.Context, _, blob []byte) ([]byte, error) {
 	if f.garble {
 		return []byte("other"), nil
+	}
+	return nil, errors.New("access denied")
+}
+
+// failingSigner is a Signer that fails in a chosen way.
+type failingSigner struct{ signErr, wrongKey bool }
+
+// Sign fails when signErr is set.
+//
+// Purpose: Probe failure paths.
+// Inputs: ctx, msg.
+// Outputs: A signature from an unrelated key, or an error.
+func (f failingSigner) Sign(_ context.Context, msg []byte) ([]byte, error) {
+	if f.signErr {
+		return nil, errors.New("kms down")
+	}
+	_, other, _ := ed25519.GenerateKey(nil)
+	return ed25519.Sign(other, msg), nil
+}
+
+// Public fails unless wrongKey is set, in which case it returns a key that does not match Sign.
+//
+// Purpose: Probe failure paths.
+// Inputs: ctx.
+// Outputs: Public key or an error.
+func (f failingSigner) Public(context.Context) (ed25519.PublicKey, error) {
+	if f.wrongKey {
+		pub, _, _ := ed25519.GenerateKey(nil)
+		return pub, nil
 	}
 	return nil, errors.New("access denied")
 }

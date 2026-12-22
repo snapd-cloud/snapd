@@ -3,7 +3,6 @@ package engine
 import (
 	"cmp"
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -102,8 +101,8 @@ type Config struct {
 	GraceDefault func(ctx context.Context, environment string) int
 	// Escrow is the outer escrow-KEK layer (SNAP_ESCROW_KEK). Nil disables seal-on-write and export.
 	Escrow escrow.Wrapper
-	// BundleSigner signs export bundle manifests (SNAP_BUNDLE_SIGNING_KEY). Nil disables export.
-	BundleSigner ed25519.PrivateKey
+	// BundleSigner signs export bundle manifests (local key or KMS). Nil disables export.
+	BundleSigner escrow.Signer
 }
 
 // Engine coordinates headless SNAP BI 4-leg runtime cryptography, key rotation grace windows, and preset contributions.
@@ -117,7 +116,7 @@ type Engine struct {
 
 	graceDefault func(ctx context.Context, environment string) int
 	escrow       escrow.Wrapper
-	signer       ed25519.PrivateKey
+	signer       escrow.Signer
 }
 
 // New constructs a headless SNAP cryptographic Engine.

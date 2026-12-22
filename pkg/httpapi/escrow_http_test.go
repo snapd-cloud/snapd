@@ -32,7 +32,7 @@ func TestEscrowRoutes(t *testing.T) {
 	_, signer, _ := ed25519.GenerateKey(nil)
 	srv := newTestHTTPServerWith(t, admin, func(c *engine.Config) {
 		c.Escrow, _ = escrow.NewLocalWrapper("escrow-kek-http", bytes.Repeat([]byte{0x42}, 32))
-		c.BundleSigner = signer
+		c.BundleSigner = escrow.NewLocalSigner(signer)
 	})
 	expect := func(method, path, body string, want int) []byte {
 		t.Helper()

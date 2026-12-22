@@ -48,13 +48,13 @@ func setupEscrowEngine(t *testing.T) (*engine.Engine, ed25519.PublicKey) {
 	}
 	_, priv, _ := ed25519.GenerateKey(nil)
 	eng, err := engine.New(engine.Config{
-		Store: st, Vault: vault, Catalog: preset.NewCatalog(filepath.Join("..", "..", "presets", "banks")), Escrow: wrapper, BundleSigner: priv,
+		Store: st, Vault: vault, Catalog: preset.NewCatalog(filepath.Join("..", "..", "presets", "banks")), Escrow: wrapper, BundleSigner: escrow.NewLocalSigner(priv),
 		Now: func() time.Time { return time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC) },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := eng.BundleVerifier()
+	pub, err := eng.BundleVerifier(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestEscrowDisabledWithoutKEK(t *testing.T) {
 	if _, _, err := eng.ExportBundle(ctx, "x", store.EnvSandbox, engine.ExportBundleRequest{}); !errors.Is(err, engine.ErrEscrowDisabled) {
 		t.Fatalf("export: %v", err)
 	}
-	if _, err := eng.BundleVerifier(); !errors.Is(err, engine.ErrEscrowDisabled) {
+	if _, err := eng.BundleVerifier(t.Context()); !errors.Is(err, engine.ErrEscrowDisabled) {
 		t.Fatalf("verifier: %v", err)
 	}
 	if cov, err := eng.EscrowCoverage(ctx); err != nil || len(cov) != 0 {

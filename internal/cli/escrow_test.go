@@ -41,11 +41,11 @@ func TestEscrowCLIOfflineRoundTrip(t *testing.T) {
 	}
 	sealed, _ := escrow.Seal(rcpt, []byte("9ef0539f-b84a-4dad-98ef-bb5686006fe9"))
 	pub, priv, _ := ed25519.GenerateKey(nil)
-	bundle, err := escrow.BuildBundle(escrow.BundleContents{
+	bundle, err := escrow.BuildBundle(t.Context(), escrow.BundleContents{
 		BundleID: "EXP-7", Credential: "nobu", Environment: "sandbox", Version: 1, Recipient: rcpt, CreatedAt: time.Now(),
 		Items:   []escrow.BundleItem{{Path: escrow.PathClientSecret, Sealed: sealed}, {Path: escrow.PathBankClientKey, Plain: []byte("ck")}},
 		Omitted: []escrow.Omission{{Path: escrow.PathOurPrivateKey, Reason: escrow.OmitNotExportable}},
-	}, priv)
+	}, escrow.NewLocalSigner(priv))
 	if err != nil {
 		t.Fatal(err)
 	}

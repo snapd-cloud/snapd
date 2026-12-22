@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json/v2"
@@ -683,6 +686,83 @@ func TestKMSEscrowWrapper(t *testing.T) {
 		t.Fatal("wrapped under an unknown key")
 	}
 	if _, err := provider.NewKMSEscrowWrapper(provider.AWSKMSConfig{KeyID: " "}); err == nil {
+		t.Fatal("empty key id accepted")
+	}
+}
+
+// TestKMSBundleSigner covers Ed25519 manifest signing inside KMS.
+//
+// Purpose: Signatures come from TrentService.Sign and verify with the key from GetPublicKey (fetched once);
+// malformed signatures, non-Ed25519 keys and KMS errors are refused.
+// Inputs: t.
+// Outputs: None.
+func TestKMSBundleSigner(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	mode := "ok"
+	var publicCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Message string `json:"Message"`
+		}
+		_ = json.Unmarshal(body, &req)
+		switch {
+		case mode == "deny":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"__type":"AccessDeniedException"}`))
+		case r.Header.Get("X-Amz-Target") == "TrentService.Sign":
+			msg, _ := base64.StdEncoding.DecodeString(req.Message)
+			sig := ed25519.Sign(priv, msg)
+			if mode == "short" {
+				sig = sig[:10]
+			}
+			_ = json.MarshalWrite(w, map[string]string{"Signature": base64.StdEncoding.EncodeToString(sig)})
+		case r.Header.Get("X-Amz-Target") == "TrentService.GetPublicKey":
+			publicCalls++
+			der, _ := x509.MarshalPKIXPublicKey(pub)
+			if mode == "rsa" {
+				der, _ = x509.MarshalPKIXPublicKey(&rsaKey.PublicKey)
+			}
+			if mode == "garbage" {
+				_ = json.MarshalWrite(w, map[string]string{"PublicKey": "!!"})
+				return
+			}
+			_ = json.MarshalWrite(w, map[string]string{"PublicKey": base64.StdEncoding.EncodeToString(der)})
+		}
+	}))
+	defer srv.Close()
+	env := map[string]string{"SNAP_AWS_KMS_ENDPOINT": srv.URL}
+	s, err := provider.NewKMSBundleSignerFromEnv(func(k string) string { return env[k] }, "alias/snapd-bundle-signing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	sig, err := s.Sign(ctx, []byte("manifest"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Public(ctx)
+	if err != nil || !ed25519.Verify(got, []byte("manifest"), sig) {
+		t.Fatalf("public key does not verify the KMS signature: %v", err)
+	}
+	if _, err := s.Public(ctx); err != nil || publicCalls != 1 {
+		t.Fatalf("public key not cached: %d calls", publicCalls)
+	}
+	for _, m := range []string{"short", "deny"} {
+		mode = m
+		if _, err := s.Sign(ctx, []byte("x")); err == nil {
+			t.Errorf("%s signature accepted", m)
+		}
+	}
+	for _, m := range []string{"rsa", "garbage", "deny"} {
+		mode = m
+		fresh, _ := provider.NewKMSBundleSigner(provider.AWSKMSConfig{EndpointURL: srv.URL, KeyID: "k"})
+		if _, err := fresh.Public(ctx); err == nil {
+			t.Errorf("%s public key accepted", m)
+		}
+	}
+	if _, err := provider.NewKMSBundleSigner(provider.AWSKMSConfig{KeyID: ""}); err == nil {
 		t.Fatal("empty key id accepted")
 	}
 }
