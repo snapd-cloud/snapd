@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -80,6 +81,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Outputs: Populates s.mux handlers.
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+	s.mux.HandleFunc("GET /v1/health", s.requireAdmin(s.handleHealthDetail))
 
 	// Runtime SNAP BI 4-Leg Crypto API (authenticated by Scoped App API Key: snap_test_... / snap_live_...)
 	s.mux.HandleFunc("POST /v1/sign/outbound", s.handleSignOutbound)
@@ -143,12 +145,30 @@ func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// handleHealth executes fail-closed PostgreSQL + KMS Vault health checks.
+// handleHealth executes fail-closed PostgreSQL + KMS Vault health checks and reports only the outcome.
 //
-// Purpose: Serves `GET /healthz` for Kubernetes/Docker readiness probes.
+// Purpose: Serves the public `GET /healthz` probe without naming the KMS provider, the master key or a failure cause.
 // Inputs: w (http.ResponseWriter), r (*http.Request).
-// Outputs: HTTP 200 JSON on healthy DB+KMS, or HTTP 503 PROVIDER_UNAVAILABLE.
+// Outputs: HTTP 200 {"status":"ok"}, or HTTP 503 PROVIDER_UNAVAILABLE with the cause written to the server log.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	status, err := s.engine.Health(r.Context())
+	if err != nil {
+		slog.ErrorContext(r.Context(), "health check failed", "error", err)
+		writeJSON(w, http.StatusServiceUnavailable, ErrorBody{
+			Code:    "PROVIDER_UNAVAILABLE",
+			Message: "service is not ready",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": status.Status})
+}
+
+// handleHealthDetail runs the same checks as handleHealth and reports the database, KMS provider and master key ID.
+//
+// Purpose: Serves the admin-only `GET /v1/health` so operators can confirm which vault is in use or why a check fails.
+// Inputs: w (http.ResponseWriter), r (*http.Request) already authorized by requireAdmin.
+// Outputs: HTTP 200 engine.HealthStatus JSON, or HTTP 503 PROVIDER_UNAVAILABLE naming the failed check.
+func (s *Server) handleHealthDetail(w http.ResponseWriter, r *http.Request) {
 	status, err := s.engine.Health(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, ErrorBody{

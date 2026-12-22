@@ -80,7 +80,7 @@ docker run -d --name snapd --network snapd -p 8080:8080 \
   ghcr.io/snapd-cloud/snapd:0.1.0
 
 curl -s http://localhost:8080/healthz
-# {"status":"ok","database":"connected","kms":{"provider":"local-vault","keyId":"snapd-kek-v1","sealed":true,...}}
+# {"status":"ok"}
 ```
 
 `-e NAME` without a value passes the variable from your shell, so secrets stay out of your shell history and `docker inspect` output of the command line. Replace `0.1.0` with the version you want from the [Releases page](https://github.com/snapd-cloud/snapd/releases), or use `:0.1` to follow patch releases.
@@ -269,7 +269,8 @@ Exit codes: `0` for success, `1` for a runtime or validation error, `2` for a us
 | `POST /v1/credentials/{name}/env/{environment}/rotate` | Rotate any set of components in one new version, with a grace window |
 | `POST /v1/credentials/{name}/env/{environment}/versions/{version}/retire` | End a grace window early |
 | `POST /v1/app-keys` | Issue `snap_test_...` or `snap_live_...` application keys |
-| `GET /healthz` | Liveness |
+| `GET /healthz` | Public readiness probe. Returns only `{"status":"ok"}`, or 503 when the database or KMS check fails |
+| `GET /v1/health` | Admin: database, KMS provider and master key ID, or the cause of a failed check |
 
 The connection's pinned preset selects the leg from the HTTP method (default `POST`) and the bank path. For example, to request B2B token signing for Nobu QRIS MPM 1.4.5:
 
