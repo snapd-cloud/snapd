@@ -66,6 +66,9 @@ type CreateRSARequest struct {
 	Version  string
 	Bits     int
 	ScopeAAD []byte
+	// Escrow, when set, receives the PKCS#8 PEM before it is erased so the caller can seal an escrow copy
+	// (Escrow mode). Nil keeps the key non-exportable. An error aborts key creation.
+	Escrow func(privatePEM []byte) error
 }
 
 // CreatedRSAKey holds the wrapped private-key envelope and exportable public key metadata (zero raw private key!).
@@ -197,7 +200,7 @@ func createRSA(ctx context.Context, req CreateRSARequest, name string, seal func
 	if err != nil {
 		return CreatedRSAKey{}, err
 	}
-	key, err := packageRSA(priv, seal)
+	key, err := packageRSA(priv, seal, req.Escrow)
 	if err != nil {
 		return CreatedRSAKey{}, err
 	}
@@ -206,10 +209,10 @@ func createRSA(ctx context.Context, req CreateRSARequest, name string, seal func
 	return key, nil
 }
 
-// Purpose: Encode RSA material and erase the transient private PEM after sealing.
-// Inputs: Generated key and a provider-bound envelope writer.
-// Outputs: Encrypted PKCS8, public PEM and fingerprint or an error.
-func packageRSA(priv *rsa.PrivateKey, seal func([]byte) ([]byte, error)) (CreatedRSAKey, error) {
+// Purpose: Encode RSA material, hand the private PEM to the optional escrow sealer, and erase it after sealing.
+// Inputs: Generated key, a provider-bound envelope writer and an optional escrow sealer.
+// Outputs: Encrypted PKCS8, public PEM and fingerprint, or an error.
+func packageRSA(priv *rsa.PrivateKey, seal func([]byte) ([]byte, error), escrow func([]byte) error) (CreatedRSAKey, error) {
 	pem, privateErr := snapcrypto.EncodePrivateKeyPKCS8PEM(priv)
 	defer clear(pem)
 	public, publicErr := snapcrypto.EncodePublicKeyPEM(&priv.PublicKey)
@@ -220,6 +223,11 @@ func packageRSA(priv *rsa.PrivateKey, seal func([]byte) ([]byte, error)) (Create
 	envelope, err := seal(pem)
 	if err != nil {
 		return CreatedRSAKey{}, err
+	}
+	if escrow != nil {
+		if err := escrow(pem); err != nil {
+			return CreatedRSAKey{}, err
+		}
 	}
 	return CreatedRSAKey{EncryptedEnvelope: envelope, PublicKeyPEM: public, FingerprintSHA256: fp}, nil
 }

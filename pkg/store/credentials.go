@@ -194,8 +194,10 @@ func (s *PostgresStore) ReviseCredential(ctx context.Context, rev CredentialRevi
 
 // insertKeyVersion stores one sealed key with the next version number of its role.
 //
-// Purpose: Keeps per-role key version numbers monotonic inside the revision transaction.
-// Inputs: ctx, tx (open transaction), rec (CredentialID, Environment, KeyRole and material set).
+// Purpose: Keeps per-role key version numbers monotonic inside the revision transaction and writes the escrow copy,
+// when present, in the same commit.
+// Inputs: ctx, tx (open transaction), rec (CredentialID, Environment, KeyRole and material set; ID preset when the
+// escrow copy is bound to it).
 // Outputs: Stored KeyVersionRecord, or mapped database error.
 func insertKeyVersion(ctx context.Context, tx pgx.Tx, rec KeyVersionRecord) (KeyVersionRecord, error) {
 	var out KeyVersionRecord
@@ -204,12 +206,18 @@ func insertKeyVersion(ctx context.Context, tx pgx.Tx, rec KeyVersionRecord) (Key
 		SELECT $1, $2, $3, $4, COALESCE(MAX(version), 0) + 1, $5, $6, $7, $8
 		FROM key_versions WHERE credential_id = $2 AND environment = $3 AND key_role = $4
 		RETURNING id, credential_id, environment, key_role, version, provider, encrypted_envelope, public_pem, fingerprint_sha256, created_at
-	`, uuid.NewV7().String(), rec.CredentialID, rec.Environment, rec.KeyRole,
+	`, cmp.Or(rec.ID, uuid.NewV7().String()), rec.CredentialID, rec.Environment, rec.KeyRole,
 		rec.Provider, rec.EncryptedEnvelope, rec.PublicPEM, rec.FingerprintSHA256,
 	).Scan(&out.ID, &out.CredentialID, &out.Environment, &out.KeyRole, &out.Version,
 		&out.Provider, &out.EncryptedEnvelope, &out.PublicPEM, &out.FingerprintSHA256, &out.CreatedAt)
 	if err != nil {
 		return KeyVersionRecord{}, mapDBError(err)
+	}
+	if rec.Escrow != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO escrow_items (key_version_id, recipient_fingerprint, wrapped_ciphertext) VALUES ($1, $2, $3)`,
+			out.ID, rec.Escrow.RecipientFingerprint, rec.Escrow.Wrapped); err != nil {
+			return KeyVersionRecord{}, mapDBError(err)
+		}
 	}
 	return out, nil
 }

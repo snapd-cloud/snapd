@@ -19,6 +19,7 @@ import (
 	"github.com/snapd-cloud/snapd/pkg/canonical"
 	snapcrypto "github.com/snapd-cloud/snapd/pkg/crypto"
 	"github.com/snapd-cloud/snapd/pkg/diagnosis"
+	"github.com/snapd-cloud/snapd/pkg/escrow"
 	"github.com/snapd-cloud/snapd/pkg/preset"
 	"github.com/snapd-cloud/snapd/pkg/provider"
 	"github.com/snapd-cloud/snapd/pkg/store"
@@ -98,6 +99,10 @@ type Config struct {
 	// GraceDefault returns the rotation grace window (hours) used when a credential has no override for an
 	// environment. Nil means 24 hours for both environments. Results are clamped to 0..store.MaxGraceHours.
 	GraceDefault func(ctx context.Context, environment string) int
+	// Escrow is the outer escrow-KEK layer (SNAP_ESCROW_KEK). Nil disables seal-on-write and export.
+	Escrow escrow.Wrapper
+	// BundleSigner signs export bundle manifests (local key or KMS). Nil disables export.
+	BundleSigner escrow.Signer
 }
 
 // Engine coordinates headless SNAP BI 4-leg runtime cryptography, key rotation grace windows, and preset contributions.
@@ -110,6 +115,8 @@ type Engine struct {
 	accel   *runtimeAccelerator
 
 	graceDefault func(ctx context.Context, environment string) int
+	escrow       escrow.Wrapper
+	signer       escrow.Signer
 }
 
 // New constructs a headless SNAP cryptographic Engine.
@@ -132,6 +139,8 @@ func New(cfg Config) (*Engine, error) {
 		hook:    cfg.Hook,
 		now:     clock,
 		accel:   newRuntimeAccelerator(cfg.Store),
+		escrow:  cfg.Escrow,
+		signer:  cfg.BundleSigner,
 
 		graceDefault: cfg.GraceDefault,
 	}, nil
@@ -456,8 +465,10 @@ type ConfigureEnvironmentRequest struct {
 	InboundPartnerID      string `json:"inboundPartnerId,omitempty"`
 	InboundCallbackSecret string `json:"inboundCallbackSecret,omitempty"`
 	GenerateOutboundRSA   bool   `json:"generateOutboundRsa,omitzero"`
-	RSABits               int    `json:"rsaBits,omitzero"`
-	Actor                 string `json:"actor,omitempty"`
+	// EscrowOutboundRSA generates the RSA key in Escrow mode (sealed to the Recovery Key); fixed for the key's life.
+	EscrowOutboundRSA bool   `json:"escrowOutboundRsa,omitzero"`
+	RSABits           int    `json:"rsaBits,omitzero"`
+	Actor             string `json:"actor,omitempty"`
 }
 
 // ConfigureEnvironmentResult summarizes non-secret versions and public key metadata provisioned for an environment tab.

@@ -96,7 +96,7 @@ func (s *PostgresStore) Ping(ctx context.Context) error {
 // Outputs: nil on success, or error if truncation fails.
 func (s *PostgresStore) ResetForTests(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, `
-		TRUNCATE TABLE audit_events, app_api_keys, credential_versions, key_versions, connections, bank_credentials, bank_presets CASCADE;
+		TRUNCATE TABLE audit_events, escrow_recipients, app_api_keys, credential_versions, key_versions, connections, bank_credentials, bank_presets CASCADE;
 	`)
 	return err
 }

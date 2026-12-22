@@ -50,6 +50,8 @@ func RunContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		return runServe(ctx, args[1:], os.Getenv, stderr, app.Run)
 	case "migrate":
 		return runMigrate(ctx, args[1:], os.Getenv, stdout, stderr, openMigrator)
+	case "escrow":
+		return runEscrow(ctx, args[1:], stdout, stderr)
 	case "credentials":
 		return runCredentials(args[1:], stdout, stderr)
 	case "preset":
@@ -77,6 +79,10 @@ func printRootUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  snapd-cli credentials generate|get --credential NAME --env sandbox|production [--client-key=false] [--client-secret=false] [--rsa=false] [--rsa-bits 2048]")
 	_, _ = fmt.Fprintln(w, "  snapd-cli credentials rotate --credential NAME --env ENV --file rotate.json|-")
 	_, _ = fmt.Fprintln(w, "  snapd-cli credentials versions|usage --credential NAME --env ENV [--window-hours 6]")
+	_, _ = fmt.Fprintln(w, "  snapd-cli escrow keygen --out IDENTITY_FILE")
+	_, _ = fmt.Fprintln(w, "  snapd-cli escrow status | set-recipient --recipient age1...")
+	_, _ = fmt.Fprintln(w, "  snapd-cli escrow export --credential NAME --env ENV [--version N] [--bundle-id ID] --out FILE")
+	_, _ = fmt.Fprintln(w, "  snapd-cli escrow open --bundle FILE --identity IDENTITY_FILE --signing-key BASE64 --out DIR")
 	_, _ = fmt.Fprintln(w, "  snapd-cli credentials retire --credential NAME --env ENV --version N --reason TEXT")
 	_, _ = fmt.Fprintln(w, "  snapd-cli credentials extend --credential NAME --env ENV --version N --hours H")
 	_, _ = fmt.Fprintln(w, "  snapd-cli credentials grace --credential NAME --env ENV (--hours H | --default)")

@@ -1,7 +1,7 @@
 # AGENTS.md — `snapd-core/internal/cli`
 
 ## 1. Folder Purpose
-Implements all command handlers for the single `snapd-cli` binary: `snapd-cli serve` (`serve.go`, boots the daemon via `internal/app` from immutable `SNAP_*` env), `snapd-cli migrate [up|status]` (`migrate.go`, applies or lists versioned schema migrations from `SNAP_DATABASE_URL`), `snapd-cli credentials`, and `snapd-cli preset`, enabling open-source contributors and headless operators to list, inspect, scaffold/add, edit, verify, seed, and export multi-version SNAP BI bank presets.
+Implements all command handlers for the single `snapd-cli` binary: `snapd-cli serve` (`serve.go`, boots the daemon via `internal/app` from immutable `SNAP_*` env), `snapd-cli migrate [up|status]` (`migrate.go`, applies or lists versioned schema migrations from `SNAP_DATABASE_URL`), `snapd-cli credentials`, `snapd-cli escrow` (`escrow.go`: Recovery Key keygen, recipient registration, locked bundle export and offline opening; the identity file never leaves the operator's machine), and `snapd-cli preset`, enabling open-source contributors and headless operators to list, inspect, scaffold/add, edit, verify, seed, and export multi-version SNAP BI bank presets.
 
 ## 2. Source Code Standards
 - Never write directly to `os.Stdout` or `os.Stderr` or call `os.Exit`: accept `(args []string, stdout, stderr io.Writer)` and return an integer exit code (`0` success, `1` operational/validation failure, `2` flag/usage error).

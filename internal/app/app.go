@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/snapd-cloud/snapd/pkg/engine"
+	"github.com/snapd-cloud/snapd/pkg/escrow"
 	"github.com/snapd-cloud/snapd/pkg/httpapi"
 	"github.com/snapd-cloud/snapd/pkg/preset"
 	"github.com/snapd-cloud/snapd/pkg/provider"
@@ -30,6 +31,10 @@ type EnvConfig struct {
 	// Default rotation grace windows (hours) for credentials without an override; nil means 24.
 	SandboxGraceHours    *int
 	ProductionGraceHours *int
+	// Escrow and BundleSigner come from SNAP_ESCROW_KEK or SNAP_ESCROW_KMS_KEY_ID, plus SNAP_BUNDLE_SIGNING_KEY;
+	// nil disables escrow. Run probes the escrow layer before serving.
+	Escrow       escrow.Wrapper
+	BundleSigner escrow.Signer
 }
 
 // ConfigFromLookup parses immutable `SNAP_*` daemon settings using the provided environment lookup function.
@@ -59,6 +64,19 @@ func ConfigFromLookup(getenv func(string) string) (EnvConfig, error) {
 	}
 	if cfg.KMSProvider != provider.ProviderAWSKMS && cfg.KMSMasterKey == "" {
 		return EnvConfig{}, errors.New("app: SNAP_KMS_MASTER_KEY is required (64-char hex or base64 32-byte key)")
+	}
+	cfg.Escrow, cfg.BundleSigner, err = escrow.FromEnv(escrow.EnvConfig{
+		KEK:             getenv("SNAP_ESCROW_KEK"),
+		KMSKeyID:        getenv("SNAP_ESCROW_KMS_KEY_ID"),
+		SigningKey:      getenv("SNAP_BUNDLE_SIGNING_KEY"),
+		SigningKMSKeyID: getenv("SNAP_BUNDLE_SIGNING_KMS_KEY_ID"),
+		RuntimeKMSKeyID: cfg.KMSKeyID,
+	}, &escrow.KMS{
+		Wrapper: func(keyID string) (escrow.Wrapper, error) { return provider.NewKMSEscrowWrapperFromEnv(getenv, keyID) },
+		Signer:  func(keyID string) (escrow.Signer, error) { return provider.NewKMSBundleSignerFromEnv(getenv, keyID) },
+	})
+	if err != nil {
+		return EnvConfig{}, err
 	}
 	return cfg, nil
 }
@@ -124,6 +142,12 @@ func Run(ctx context.Context, cfg EnvConfig, readyAddrCh chan<- string) error {
 		return err
 	}
 
+	if cfg.Escrow != nil {
+		if err := escrow.Probe(ctx, cfg.Escrow, cfg.BundleSigner); err != nil {
+			return err
+		}
+	}
+
 	var cat *preset.Catalog
 	if cfg.PresetsDir != "" {
 		cat = preset.NewCatalog(cfg.PresetsDir)
@@ -134,6 +158,8 @@ func Run(ctx context.Context, cfg EnvConfig, readyAddrCh chan<- string) error {
 		Vault:        vault,
 		Catalog:      cat,
 		GraceDefault: graceDefault(cfg),
+		Escrow:       cfg.Escrow,
+		BundleSigner: cfg.BundleSigner,
 	})
 	if err != nil {
 		return err

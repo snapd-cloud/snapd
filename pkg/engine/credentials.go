@@ -19,7 +19,9 @@ type GenerateCredentialsRequest struct {
 	GenerateClientKey    bool                   `json:"generateClientKey"`
 	GenerateClientSecret bool                   `json:"generateClientSecret"`
 	GenerateOutboundRSA  bool                   `json:"generateOutboundRsa"`
-	RSABits              int                    `json:"rsaBits,omitzero"`
+	// EscrowOutboundRSA generates the RSA key in Escrow mode (sealed to the Recovery Key); fixed for the key's life.
+	EscrowOutboundRSA bool `json:"escrowOutboundRsa,omitzero"`
+	RSABits           int  `json:"rsaBits,omitzero"`
 }
 
 // PartnerCredentials deliberately excludes the callback secret.
@@ -155,7 +157,7 @@ func (e *Engine) GenerateCredentials(ctx context.Context, name, env string, req 
 		out.InboundClientSecret, out.SecretShownOnce = secret, true
 	}
 	if req.GenerateOutboundRSA {
-		key, err := e.prepareRSA(ctx, cred, env, cmp.Or(req.RSABits, 2048))
+		key, err := e.prepareRSA(ctx, cred, env, cmp.Or(req.RSABits, 2048), req.EscrowOutboundRSA)
 		if err != nil {
 			return IssuedCredentials{}, err
 		}

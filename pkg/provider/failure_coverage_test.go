@@ -170,12 +170,12 @@ func TestLocalProviderErrors(t *testing.T) {
 	fail(err)
 	_, err = v.probe(func([]byte, snapcrypto.EnvelopeRecord) ([]byte, error) { return nil, io.ErrClosedPipe })
 	fail(err)
-	_, err = packageRSA(&rsa.PrivateKey{}, nil)
+	_, err = packageRSA(&rsa.PrivateKey{}, nil, nil)
 	fail(err)
 	key, err := snapcrypto.GenerateRSAKeyPair(2048)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = packageRSA(key, func([]byte) ([]byte, error) { return nil, io.ErrClosedPipe })
+	_, err = packageRSA(key, func([]byte) ([]byte, error) { return nil, io.ErrClosedPipe }, nil)
 	fail(err)
 }

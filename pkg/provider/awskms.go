@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -114,22 +117,160 @@ func NewAWSKMSVault(cfg AWSKMSConfig) (*AWSKMSVault, error) {
 // Inputs: None (reads SNAP_KMS_KEY_ID, AWS_ENDPOINT_URL, SNAP_AWS_KMS_ENDPOINT, AWS_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN).
 // Outputs: *AWSKMSVault instance, or error if SNAP_KMS_KEY_ID or endpoint configuration is invalid.
 func NewAWSKMSVaultFromEnv() (*AWSKMSVault, error) {
-	return NewAWSKMSVault(AWSKMSConfig{
+	return NewAWSKMSVault(awsKMSConfigFromEnv(os.Getenv, os.Getenv("SNAP_KMS_KEY_ID")))
+}
+
+// awsKMSConfigFromEnv reads the AWS endpoint, region and credentials shared by the runtime and escrow keys.
+//
+// Purpose: One place for the AWS_* and SNAP_AWS_KMS_ENDPOINT lookups.
+// Inputs: getenv (environment lookup), keyID (the CMK this client will use).
+// Outputs: AWSKMSConfig.
+func awsKMSConfigFromEnv(getenv func(string) string, keyID string) AWSKMSConfig {
+	return AWSKMSConfig{
 		EndpointURL: cmp.Or(
-			strings.TrimSpace(os.Getenv("SNAP_AWS_KMS_ENDPOINT")),
-			strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL_KMS")),
-			strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL")),
+			strings.TrimSpace(getenv("SNAP_AWS_KMS_ENDPOINT")),
+			strings.TrimSpace(getenv("AWS_ENDPOINT_URL_KMS")),
+			strings.TrimSpace(getenv("AWS_ENDPOINT_URL")),
 		),
 		Region: cmp.Or(
-			strings.TrimSpace(os.Getenv("AWS_REGION")),
-			strings.TrimSpace(os.Getenv("AWS_DEFAULT_REGION")),
+			strings.TrimSpace(getenv("AWS_REGION")),
+			strings.TrimSpace(getenv("AWS_DEFAULT_REGION")),
 			"ap-southeast-3",
 		),
-		KeyID:           os.Getenv("SNAP_KMS_KEY_ID"),
-		AccessKeyID:     os.Getenv("AWS_ACCESS_KEY_ID"),
-		SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY"),
-		SessionToken:    os.Getenv("AWS_SESSION_TOKEN"),
-	})
+		KeyID:           keyID,
+		AccessKeyID:     getenv("AWS_ACCESS_KEY_ID"),
+		SecretAccessKey: getenv("AWS_SECRET_ACCESS_KEY"),
+		SessionToken:    getenv("AWS_SESSION_TOKEN"),
+	}
+}
+
+// KMSEscrowWrapper is the outer escrow layer backed by a dedicated AWS KMS customer master key: each item gets a
+// random DEK, and the DEK is wrapped by KMS with the item scope as EncryptionContext.
+type KMSEscrowWrapper struct {
+	vault *AWSKMSVault
+}
+
+// NewKMSEscrowWrapper builds the escrow layer on an AWS KMS key.
+//
+// Purpose: Lets SNAP_ESCROW_KMS_KEY_ID replace the local SNAP_ESCROW_KEK; the escrow KEK then never exists outside KMS.
+// Inputs: cfg (endpoint, region, credentials; KeyID is the escrow CMK and must differ from the runtime CMK).
+// Outputs: *KMSEscrowWrapper, or an error for an empty key id or invalid endpoint.
+func NewKMSEscrowWrapper(cfg AWSKMSConfig) (*KMSEscrowWrapper, error) {
+	v, err := NewAWSKMSVault(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &KMSEscrowWrapper{vault: v}, nil
+}
+
+// NewKMSEscrowWrapperFromEnv builds the escrow layer from the same AWS_* environment as the runtime vault.
+//
+// Purpose: snapd-cli serve bootstrap for SNAP_ESCROW_KMS_KEY_ID.
+// Inputs: getenv (environment lookup), keyID (escrow CMK id, ARN or alias).
+// Outputs: *KMSEscrowWrapper, or an error.
+func NewKMSEscrowWrapperFromEnv(getenv func(string) string, keyID string) (*KMSEscrowWrapper, error) {
+	return NewKMSEscrowWrapper(awsKMSConfigFromEnv(getenv, keyID))
+}
+
+// KMSBundleSigner signs export bundle manifests with an AWS KMS Ed25519 key (ECC_NIST_EDWARDS25519), so the bundle
+// signing key never exists outside KMS.
+type KMSBundleSigner struct {
+	vault *AWSKMSVault
+
+	mu  sync.Mutex
+	pub ed25519.PublicKey
+}
+
+// NewKMSBundleSigner builds a signer on an AWS KMS Ed25519 key.
+//
+// Purpose: SNAP_BUNDLE_SIGNING_KMS_KEY_ID replaces the local SNAP_BUNDLE_SIGNING_KEY.
+// Inputs: cfg (endpoint, region, credentials; KeyID is the SIGN_VERIFY Ed25519 key).
+// Outputs: *KMSBundleSigner, or an error for an empty key id or invalid endpoint.
+func NewKMSBundleSigner(cfg AWSKMSConfig) (*KMSBundleSigner, error) {
+	v, err := NewAWSKMSVault(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &KMSBundleSigner{vault: v}, nil
+}
+
+// NewKMSBundleSignerFromEnv builds the KMS bundle signer from the same AWS_* environment as the runtime vault.
+//
+// Purpose: snapd-cli serve bootstrap for SNAP_BUNDLE_SIGNING_KMS_KEY_ID.
+// Inputs: getenv, keyID.
+// Outputs: *KMSBundleSigner, or an error.
+func NewKMSBundleSignerFromEnv(getenv func(string) string, keyID string) (*KMSBundleSigner, error) {
+	return NewKMSBundleSigner(awsKMSConfigFromEnv(getenv, keyID))
+}
+
+// Sign signs msg with TrentService.Sign (ED25519_SHA_512, RAW: standard Ed25519 over the message).
+//
+// Purpose: escrow.Signer implementation.
+// Inputs: ctx, msg (manifest bytes).
+// Outputs: 64-byte signature, or a KMS error.
+func (s *KMSBundleSigner) Sign(ctx context.Context, msg []byte) ([]byte, error) {
+	var resp struct {
+		Signature string `json:"Signature"`
+	}
+	if err := s.vault.callTrent(ctx, "TrentService.Sign", map[string]any{
+		"KeyId": s.vault.keyID, "Message": base64.StdEncoding.EncodeToString(msg),
+		"MessageType": "RAW", "SigningAlgorithm": "ED25519_SHA_512",
+	}, &resp); err != nil {
+		return nil, err
+	}
+	sig, err := base64.StdEncoding.DecodeString(resp.Signature)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return nil, errors.New("provider: aws kms returned an invalid Ed25519 signature")
+	}
+	return sig, nil
+}
+
+// Public returns the key's Ed25519 public key, fetched once with TrentService.GetPublicKey.
+//
+// Purpose: escrow.Signer implementation; status screens and the vault verify bundles with it.
+// Inputs: ctx.
+// Outputs: Ed25519 public key, or a KMS or parse error.
+func (s *KMSBundleSigner) Public(ctx context.Context) (ed25519.PublicKey, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pub != nil {
+		return s.pub, nil
+	}
+	var resp struct {
+		PublicKey string `json:"PublicKey"`
+	}
+	if err := s.vault.callTrent(ctx, "TrentService.GetPublicKey", map[string]any{"KeyId": s.vault.keyID}, &resp); err != nil {
+		return nil, err
+	}
+	der, err := base64.StdEncoding.DecodeString(resp.PublicKey)
+	if err != nil {
+		return nil, errors.New("provider: aws kms returned an invalid public key")
+	}
+	parsed, err := x509.ParsePKIXPublicKey(der)
+	pub, ok := parsed.(ed25519.PublicKey)
+	if err != nil || !ok {
+		return nil, errors.New("provider: bundle signing key is not an Ed25519 key")
+	}
+	s.pub = pub
+	return pub, nil
+}
+
+// Wrap seals an inner escrow ciphertext under the escrow CMK.
+//
+// Purpose: escrow.Wrapper implementation.
+// Inputs: ctx, aad (escrow.ItemAAD), inner (age ciphertext).
+// Outputs: JSON envelope bound to the escrow CMK and aad, or a KMS error.
+func (w *KMSEscrowWrapper) Wrap(ctx context.Context, aad, inner []byte) ([]byte, error) {
+	return w.vault.sealBytesJSON(ctx, aad, inner)
+}
+
+// Unwrap opens an escrow envelope; KMS refuses a different key or scope.
+//
+// Purpose: escrow.Wrapper implementation used only by the export path.
+// Inputs: ctx, aad, blob.
+// Outputs: Inner age ciphertext, or ErrEnvelopeAuthentication.
+func (w *KMSEscrowWrapper) Unwrap(ctx context.Context, aad, blob []byte) ([]byte, error) {
+	return w.vault.openBytesJSON(ctx, aad, blob)
 }
 
 // CloneForKey returns a sibling AWSKMSVault bound to a different KMS KeyID while sharing the pooled HTTP transport.
