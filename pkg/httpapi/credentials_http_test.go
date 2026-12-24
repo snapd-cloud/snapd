@@ -73,6 +73,18 @@ func TestBankCredentialRoutes(t *testing.T) {
 		t.Fatalf("rotate: %d %s", code, data)
 	}
 
+	expect("POST", "/v1/credentials/nobu-main/env/sandbox/next-rsa-key", `{bad`, 400)
+	expect("POST", "/v1/credentials/nobu-main/env/production/next-rsa-key", `{}`, 409)
+	var next store.KeyVersionRecord
+	if err := json.Unmarshal(expect("POST", "/v1/credentials/nobu-main/env/sandbox/next-rsa-key", `{}`, 201), &next); err != nil || next.PublicPEM == "" {
+		t.Fatalf("next key: %+v %v", next, err)
+	}
+	if !bytes.Contains(expect("GET", "/v1/credentials/nobu-main", "", 200), []byte(next.FingerprintSHA256)) {
+		t.Fatal("detail does not show the waiting key")
+	}
+	expect("DELETE", "/v1/credentials/nobu-main/env/sandbox/next-rsa-key", "", 200)
+	expect("DELETE", "/v1/credentials/nobu-main/env/sandbox/next-rsa-key", "", 404)
+
 	var versions struct {
 		Versions []store.CredentialVersionRecord `json:"versions"`
 	}

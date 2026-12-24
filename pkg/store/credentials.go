@@ -124,6 +124,8 @@ type CredentialRevision struct {
 	Environment  string
 	// NewKeys are sealed keys to store; each replaces its role on the resulting version.
 	NewKeys []KeyVersionRecord
+	// PreparedRSA is the fingerprint of the waiting outbound RSA key that this revision puts to work; "" leaves it waiting.
+	PreparedRSA string
 	// Apply receives the current ACTIVE version (exists=false before the first one) under a row lock and returns
 	// the next identifiers, with next.ChangedComponents naming what this revision changed. inPlace=true updates the
 	// ACTIVE row; false writes a new version and starts a grace window.
@@ -167,6 +169,13 @@ func (s *PostgresStore) ReviseCredential(ctx context.Context, rev CredentialRevi
 			}
 			next.SetKeyID(key.KeyRole, stored.ID)
 		}
+		if rev.PreparedRSA != "" {
+			id, err := takePreparedRSA(ctx, tx, rev)
+			if err != nil {
+				return err
+			}
+			next.SetKeyID(KeyRoleOutboundRSA, id)
+		}
 		switch {
 		case !exists:
 			next.Version = 1
@@ -190,6 +199,89 @@ func (s *PostgresStore) ReviseCredential(ctx context.Context, rev CredentialRevi
 		return CredentialVersionRecord{}, nil, err
 	}
 	return out, previous, nil
+}
+
+// takePreparedRSA ends the wait of the outbound RSA key that rev puts to work.
+//
+// Purpose: The caller names the key it means, so a key that was replaced in the meantime is not activated by mistake.
+// Inputs: ctx, tx (holds the credential lock), rev (scope and PreparedRSA fingerprint).
+// Outputs: Key version id, or ErrNotFound when no such key waits.
+func takePreparedRSA(ctx context.Context, tx pgx.Tx, rev CredentialRevision) (string, error) {
+	var id string
+	err := tx.QueryRow(ctx, `
+		DELETE FROM prepared_rsa_keys p USING key_versions k
+		WHERE p.credential_id = $1 AND p.environment = $2 AND k.id = p.key_version_id AND k.fingerprint_sha256 = $3
+		RETURNING k.id::text
+	`, rev.CredentialID, rev.Environment, rev.PreparedRSA).Scan(&id)
+	return id, mapDBError(err)
+}
+
+// PrepareRSAKey stores an outbound RSA key that waits to be activated, in place of an earlier one.
+//
+// Purpose: The bank can install the public key while the current key keeps signing.
+// Inputs: ctx (tenant context), key (sealed RSA key with CredentialID and Environment).
+// Outputs: Stored key, ErrNotFound for an unknown credential, or error.
+func (s *PostgresStore) PrepareRSAKey(ctx context.Context, key KeyVersionRecord) (KeyVersionRecord, error) {
+	var out KeyVersionRecord
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var locked string
+		if err := tx.QueryRow(ctx, `SELECT id::text FROM bank_credentials WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+			TenantFromContext(ctx), key.CredentialID).Scan(&locked); err != nil {
+			return mapDBError(err)
+		}
+		if _, err := deletePreparedRSA(ctx, tx, key.CredentialID, key.Environment); err != nil {
+			return err
+		}
+		var err error
+		if out, err = insertKeyVersion(ctx, tx, key); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO prepared_rsa_keys (credential_id, environment, key_version_id) VALUES ($1, $2, $3)`,
+			key.CredentialID, key.Environment, out.ID)
+		return mapDBError(err)
+	})
+	return out, err
+}
+
+// PreparedRSAKey returns the outbound RSA key that waits to be activated.
+//
+// Purpose: Shows its public key until the bank has installed it.
+// Inputs: ctx, credentialID, environment.
+// Outputs: Key, or ErrNotFound when none waits.
+func (s *PostgresStore) PreparedRSAKey(ctx context.Context, credentialID, environment string) (KeyVersionRecord, error) {
+	var out KeyVersionRecord
+	err := s.pool.QueryRow(ctx, `
+		SELECT k.id, k.credential_id, k.environment, k.key_role, k.version, k.provider, k.public_pem, k.fingerprint_sha256, k.created_at
+		FROM prepared_rsa_keys p JOIN key_versions k ON k.id = p.key_version_id
+		WHERE p.credential_id = $1 AND p.environment = $2
+	`, credentialID, environment).Scan(&out.ID, &out.CredentialID, &out.Environment, &out.KeyRole, &out.Version,
+		&out.Provider, &out.PublicPEM, &out.FingerprintSHA256, &out.CreatedAt)
+	return out, mapDBError(err)
+}
+
+// DiscardPreparedRSAKey deletes the outbound RSA key that waits to be activated.
+//
+// Purpose: A key nobody will use must not stay in the vault.
+// Inputs: ctx, credentialID, environment.
+// Outputs: nil, ErrNotFound when none waits, or error.
+func (s *PostgresStore) DiscardPreparedRSAKey(ctx context.Context, credentialID, environment string) error {
+	n, err := deletePreparedRSA(ctx, s.pool, credentialID, environment)
+	if err == nil && n == 0 {
+		err = ErrNotFound
+	}
+	return err
+}
+
+// deletePreparedRSA removes the waiting key together with its material and escrow copy.
+//
+// Purpose: Shared by replacing and discarding a waiting key. Keys of a credential version are never touched.
+// Inputs: ctx, db (pool or transaction), credentialID, environment.
+// Outputs: Number of keys removed, or error.
+func deletePreparedRSA(ctx context.Context, db dbtx, credentialID, environment string) (int64, error) {
+	tag, err := db.Exec(ctx, `
+		DELETE FROM key_versions WHERE id IN (SELECT key_version_id FROM prepared_rsa_keys WHERE credential_id = $1 AND environment = $2)
+	`, credentialID, environment)
+	return tag.RowsAffected(), mapDBError(err)
 }
 
 // insertKeyVersion stores one sealed key with the next version number of its role.
