@@ -719,6 +719,7 @@ func (s *Server) handleIssueAppKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	req.Actor = actorOf(r, "")
 	res, err := s.engine.IssueAppAPIKey(r.Context(), req)
 	if err != nil {
 		writeError(w, err)

@@ -537,6 +537,8 @@ type IssueAppAPIKeyRequest struct {
 	Environment        string   `json:"environment"`
 	AllowedConnections []string `json:"allowedConnections,omitempty"`
 	AllowedDirections  []string `json:"allowedDirections,omitempty"`
+	// Actor is recorded as the key's creator ("admin" when empty). The embedding service sets it; a request body cannot.
+	Actor string `json:"-"`
 }
 
 // IssuedAppAPIKeyResult contains the one-time raw Bearer key (never persisted in DB) alongside its metadata record.
@@ -578,6 +580,7 @@ func (e *Engine) IssueAppAPIKey(ctx context.Context, req IssueAppAPIKeyRequest) 
 		Environment:        req.Environment,
 		AllowedConnections: req.AllowedConnections,
 		AllowedDirections:  req.AllowedDirections,
+		CreatedBy:          cmp.Or(strings.TrimSpace(req.Actor), "admin"),
 	})
 	if err != nil {
 		return IssuedAppAPIKeyResult{}, err

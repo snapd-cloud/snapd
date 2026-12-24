@@ -661,13 +661,13 @@ func (s *PostgresStore) CreateAppAPIKey(ctx context.Context, rec AppAPIKeyRecord
 	row := s.pool.QueryRow(ctx, `
 		INSERT INTO app_api_keys (
 			id, tenant_id, name, key_prefix, key_hash_sha256, environment,
-			allowed_connections, allowed_directions, status
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			allowed_connections, allowed_directions, status, created_by
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING id, tenant_id, name, key_prefix, key_hash_sha256, environment,
-		          allowed_connections, allowed_directions, status, last_used_at, created_at
+		          allowed_connections, allowed_directions, status, last_used_at, created_at, created_by
 	`,
 		id, tenantID, rec.Name, rec.KeyPrefix, rec.KeyHashSHA256, rec.Environment,
-		connsJSON, dirsJSON, status,
+		connsJSON, dirsJSON, status, rec.CreatedBy,
 	)
 	return scanAppAPIKeyRow(row)
 }
@@ -680,7 +680,7 @@ func (s *PostgresStore) CreateAppAPIKey(ctx context.Context, rec AppAPIKeyRecord
 func (s *PostgresStore) GetAppAPIKeyByHash(ctx context.Context, hashSHA256 string) (AppAPIKeyRecord, error) {
 	row := s.pool.QueryRow(ctx, `
 		SELECT id, tenant_id, name, key_prefix, key_hash_sha256, environment,
-		       allowed_connections, allowed_directions, status, last_used_at, created_at
+		       allowed_connections, allowed_directions, status, last_used_at, created_at, created_by
 		FROM app_api_keys
 		WHERE key_hash_sha256 = $1
 	`, hashSHA256)
@@ -695,7 +695,7 @@ func (s *PostgresStore) GetAppAPIKeyByHash(ctx context.Context, hashSHA256 strin
 func (s *PostgresStore) ListAppAPIKeys(ctx context.Context) ([]AppAPIKeyRecord, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, tenant_id, name, key_prefix, key_hash_sha256, environment,
-		       allowed_connections, allowed_directions, status, last_used_at, created_at
+		       allowed_connections, allowed_directions, status, last_used_at, created_at, created_by
 		FROM app_api_keys
 		WHERE tenant_id = $1
 		ORDER BY created_at DESC
@@ -752,7 +752,7 @@ func scanAppAPIKeyRow(row pgx.Row) (AppAPIKeyRecord, error) {
 	var connsJSON, dirsJSON []byte
 	err := row.Scan(
 		&rec.ID, &rec.TenantID, &rec.Name, &rec.KeyPrefix, &rec.KeyHashSHA256, &rec.Environment,
-		&connsJSON, &dirsJSON, &rec.Status, &rec.LastUsedAt, &rec.CreatedAt,
+		&connsJSON, &dirsJSON, &rec.Status, &rec.LastUsedAt, &rec.CreatedAt, &rec.CreatedBy,
 	)
 	if err != nil {
 		return AppAPIKeyRecord{}, mapDBError(err)
