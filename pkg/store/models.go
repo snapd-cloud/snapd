@@ -313,6 +313,8 @@ type AppAPIKeyRecord struct {
 	Status             string     `json:"status"`
 	LastUsedAt         *time.Time `json:"lastUsedAt,omitzero"`
 	CreatedAt          time.Time  `json:"createdAt"`
+	// CreatedBy is empty for keys issued before it was recorded.
+	CreatedBy string `json:"createdBy,omitempty"`
 }
 
 // AuditEventRecord stores an append-only, secret-free (`0 SECRET LOGGED`) operational or cryptographic event.
