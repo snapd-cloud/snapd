@@ -58,6 +58,8 @@ type CredentialEnvironmentView struct {
 	GraceSource string                          `json:"graceSource"`
 	Active      *store.CredentialVersionRecord  `json:"active,omitzero"`
 	Transitions []store.CredentialVersionRecord `json:"transitions"`
+	// PreparedRSA is our next outbound RSA key: the bank can install its public key while the current one keeps signing.
+	PreparedRSA *store.KeyVersionRecord `json:"preparedRsa,omitzero"`
 }
 
 // BankCredentialDetail is a credential with the connections that share it and both environments.
@@ -80,7 +82,11 @@ type RotateBankCredentialRequest struct {
 	InboundPartnerID              string `json:"inboundPartnerId,omitempty"`
 	InboundCallbackSecret         string `json:"inboundCallbackSecret,omitempty"`
 	GenerateInboundCallbackSecret bool   `json:"generateInboundCallbackSecret,omitzero"`
-	RegenerateOutboundRSA         bool   `json:"regenerateOutboundRsa,omitzero"`
+	// RegenerateOutboundRSA signs with a new key at once: the bank rejects Leg 1 until it has installed the new public
+	// key. Use PrepareOutboundRSA and ActivatePreparedRSA to rotate without that gap.
+	RegenerateOutboundRSA bool `json:"regenerateOutboundRsa,omitzero"`
+	// ActivatePreparedRSA is the fingerprint of the prepared key to sign with from now on.
+	ActivatePreparedRSA string `json:"activatePreparedRsa,omitempty"`
 	// EscrowOutboundRSA generates the RSA key in Escrow mode (sealed to the Recovery Key); fixed for the key's life.
 	EscrowOutboundRSA bool `json:"escrowOutboundRsa,omitzero"`
 	RSABits           int  `json:"rsaBits,omitzero"`
@@ -89,6 +95,14 @@ type RotateBankCredentialRequest struct {
 	Actor      string `json:"actor,omitempty"`
 	// ClientKeyGenerator lets an embedding service enforce its inbound X-CLIENT-KEY format.
 	ClientKeyGenerator func() (string, error) `json:"-"`
+}
+
+// PrepareRSARequest configures an outbound RSA key that does not sign yet.
+type PrepareRSARequest struct {
+	RSABits int `json:"rsaBits,omitzero"`
+	// EscrowOutboundRSA generates the key in Escrow mode (sealed to the Recovery Key); fixed for the key's life.
+	EscrowOutboundRSA bool   `json:"escrowOutboundRsa,omitzero"`
+	Actor             string `json:"actor,omitempty"`
 }
 
 // RotateBankCredentialResult reports the new version. Generated secrets appear here once and are never stored readable.
@@ -363,6 +377,13 @@ func (e *Engine) credentialDetail(ctx context.Context, cred store.BankCredential
 			} else {
 				view.Transitions = append(view.Transitions, v)
 			}
+		}
+		prepared, err := e.store.PreparedRSAKey(ctx, cred.ID, env)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return BankCredentialDetail{}, err
+		}
+		if err == nil {
+			view.PreparedRSA = &prepared
 		}
 		d.Environments[env] = view
 	}
@@ -670,10 +691,12 @@ func (e *Engine) RotateBankCredential(ctx context.Context, name, env string, req
 		}
 		grace = *req.GraceHours
 	}
-	switch req.RSABits {
-	case 0, 2048, 3072, 4096:
-	default:
-		return RotateBankCredentialResult{}, fmt.Errorf("%w: rsaBits must be 2048, 3072 or 4096", ErrInvalidRequest)
+	if err := checkRSABits(req.RSABits); err != nil {
+		return RotateBankCredentialResult{}, err
+	}
+	preparedRSA := strings.TrimSpace(req.ActivatePreparedRSA)
+	if preparedRSA != "" && req.RegenerateOutboundRSA {
+		return RotateBankCredentialResult{}, fmt.Errorf("%w: choose either activatePreparedRsa or regenerateOutboundRsa", ErrInvalidRequest)
 	}
 
 	res := RotateBankCredentialResult{Credential: cred.Name, Environment: env, GraceHours: grace}
@@ -734,6 +757,7 @@ func (e *Engine) RotateBankCredential(ctx context.Context, name, env string, req
 		CredentialID: cred.ID,
 		Environment:  env,
 		NewKeys:      keys,
+		PreparedRSA:  preparedRSA,
 		Grace:        time.Duration(grace) * time.Hour,
 		Now:          e.now(),
 		Actor:        cmp.Or(strings.TrimSpace(req.Actor), "admin"),
@@ -751,6 +775,9 @@ func (e *Engine) RotateBankCredential(ctx context.Context, name, env string, req
 			for _, k := range keys {
 				c.changed = append(c.changed, k.KeyRole)
 			}
+			if preparedRSA != "" {
+				c.changed = append(c.changed, store.KeyRoleOutboundRSA)
+			}
 			if len(c.changed) == 0 {
 				return next, false, fmt.Errorf("%w: nothing to rotate, every component matches the active version", ErrInvalidRequest)
 			}
@@ -758,11 +785,19 @@ func (e *Engine) RotateBankCredential(ctx context.Context, name, env string, req
 			return next, false, nil
 		},
 	})
+	if errors.Is(err, store.ErrNotFound) {
+		// The credential itself was found above, so only the prepared key can be missing.
+		return RotateBankCredentialResult{}, fmt.Errorf("%w: the prepared RSA key was replaced, discarded or already activated", ErrKeyNotActive)
+	}
 	if err != nil {
 		return RotateBankCredentialResult{}, err
 	}
 	e.accel.invalidateAll()
 
+	if preparedRSA != "" {
+		k := ver.Keys[store.KeyRoleOutboundRSA]
+		res.OutboundRSAPublicPEM, res.OutboundRSAFingerprint = k.PublicPEM, k.FingerprintSHA256
+	}
 	res.Version, res.Previous, res.Changed = ver, prev, ver.ChangedComponents
 	conns, err := e.store.ListConnectionsByCredential(ctx, cred.ID)
 	if err != nil {
@@ -775,6 +810,70 @@ func (e *Engine) RotateBankCredential(ctx context.Context, name, env string, req
 	e.auditCredential(ctx, req.Actor, "CREDENTIAL_ROTATED", cred.Name, env, ver.Version,
 		fmt.Sprintf("%s; grace=%dh", strings.Join(res.Changed, ","), grace))
 	return res, nil
+}
+
+// checkRSABits accepts the RSA key sizes snapd generates; 0 means the default.
+//
+// Purpose: Shared by rotating and preparing a key.
+// Inputs: bits.
+// Outputs: nil, or ErrInvalidRequest.
+func checkRSABits(bits int) error {
+	switch bits {
+	case 0, 2048, 3072, 4096:
+		return nil
+	}
+	return fmt.Errorf("%w: rsaBits must be 2048, 3072 or 4096", ErrInvalidRequest)
+}
+
+// PrepareOutboundRSA generates our next outbound RSA key without using it.
+//
+// Purpose: A bank verifies Leg 1 with the public key it holds, so a new key may only sign once the bank has installed
+// it. This key waits until RotateBankCredential activates it by fingerprint. Preparing again replaces the waiting key.
+// Inputs: ctx, name, env, req (key size and Escrow mode).
+// Outputs: The key's public part, ErrKeyNotActive when the environment was never configured, or ErrInvalidRequest.
+func (e *Engine) PrepareOutboundRSA(ctx context.Context, name, env string, req PrepareRSARequest) (store.KeyVersionRecord, error) {
+	cred, err := e.credentialEnv(ctx, name, env)
+	if err != nil {
+		return store.KeyVersionRecord{}, err
+	}
+	if err := checkRSABits(req.RSABits); err != nil {
+		return store.KeyVersionRecord{}, err
+	}
+	if _, ok, err := e.activeVersion(ctx, cred.ID, env); err != nil {
+		return store.KeyVersionRecord{}, err
+	} else if !ok {
+		return store.KeyVersionRecord{}, fmt.Errorf("%w: configure %s on %q before preparing its next key", ErrKeyNotActive, env, cred.Name)
+	}
+	key, err := e.prepareRSA(ctx, cred, env, cmp.Or(req.RSABits, 2048), req.EscrowOutboundRSA)
+	if err != nil {
+		return store.KeyVersionRecord{}, err
+	}
+	key.CredentialID, key.Environment = cred.ID, env
+	stored, err := e.store.PrepareRSAKey(ctx, key)
+	if err != nil {
+		return store.KeyVersionRecord{}, err
+	}
+	e.auditCredential(ctx, req.Actor, "CREDENTIAL_RSA_PREPARED", cred.Name, env, 0, "fingerprint="+stored.FingerprintSHA256)
+	return stored, nil
+}
+
+// DiscardPreparedRSA deletes the outbound RSA key that waits to be activated.
+//
+// Purpose: Undo for PrepareOutboundRSA; the key that signs now is not affected.
+// Inputs: ctx, name, env, actor.
+// Outputs: nil, or ErrNotAvailable when no key waits.
+func (e *Engine) DiscardPreparedRSA(ctx context.Context, name, env, actor string) error {
+	cred, err := e.credentialEnv(ctx, name, env)
+	if err != nil {
+		return err
+	}
+	if err := e.store.DiscardPreparedRSAKey(ctx, cred.ID, env); errors.Is(err, store.ErrNotFound) {
+		return ErrNotAvailable
+	} else if err != nil {
+		return err
+	}
+	e.auditCredential(ctx, actor, "CREDENTIAL_RSA_DISCARDED", cred.Name, env, 0, "")
+	return nil
 }
 
 // ListCredentialVersions returns the full version history of a credential environment, newest first.

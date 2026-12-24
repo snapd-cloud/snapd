@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/snapd-cloud/snapd/pkg/canonical"
 )
@@ -233,6 +234,10 @@ func validateSingleLeg(name string, leg *LegSpec) error {
 		method, path, ok := strings.Cut(strings.TrimSpace(route), " ")
 		if !ok || method == "" || !strings.HasPrefix(path, "/") {
 			return fmt.Errorf("%w: leg %s route %q must have format 'METHOD /relative/path'", ErrInvalidPreset, name, route)
+		}
+		// A pasted "https://host/path" or a path with a space matches no request, so signing would always be refused.
+		if strings.Contains(path, "//") || strings.ContainsFunc(path, unicode.IsSpace) || slices.Contains(strings.Split(path, "/"), "..") {
+			return fmt.Errorf("%w: leg %s route %q must be a path without a host, spaces, '//' or '..'", ErrInvalidPreset, name, route)
 		}
 	}
 	if len(leg.StringToSign.Segments) == 0 {

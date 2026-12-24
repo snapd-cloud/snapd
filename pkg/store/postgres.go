@@ -509,6 +509,19 @@ func (s *PostgresStore) SetCredentialConnectionsEnvStatus(ctx context.Context, c
 	return mapDBError(err)
 }
 
+// SetAntiReplayWindow sets how old an inbound X-TIMESTAMP may be on every connection of the tenant.
+//
+// Purpose: Lets a host with one policy for all connections apply it to those that already exist.
+// Inputs: ctx (tenant context), seconds.
+// Outputs: nil, or error.
+func (s *PostgresStore) SetAntiReplayWindow(ctx context.Context, seconds int) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE connections SET anti_replay_window_sec = $2, updated_at = NOW()
+		WHERE tenant_id = $1 AND anti_replay_window_sec <> $2
+	`, TenantFromContext(ctx), seconds)
+	return mapDBError(err)
+}
+
 // SetConnectionBaseURL stores or clears a connection's own partner base URL for one environment.
 //
 // Purpose: Lets one service of a bank use a different host than the credential's default.
@@ -882,10 +895,13 @@ func (s *PostgresStore) ListAuditEvents(ctx context.Context, connectionAlias str
 // Outputs: []AuditEventRecord ordered newest first, empty for an unknown cursor, or error.
 func (s *PostgresStore) QueryAuditEvents(ctx context.Context, q AuditQuery) ([]AuditEventRecord, error) {
 	lim := min(max(cmp.Or(q.Limit, 50), 1), 500)
-	// Written into the statement, not passed as a parameter, so the planner can use idx_audit_events_admin.
+	// Written into the statement, not passed as a parameter, so the planner can use the partial indexes.
 	filter := ""
 	if q.AdminOnly {
 		filter = ` AND direction IN ('ADMIN', 'CATALOG')`
+	}
+	if q.FailedOnly {
+		filter += ` AND result NOT IN ('OK', 'VALID')`
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, tenant_id, occurred_at, app_api_key_id, actor, action, connection_alias,

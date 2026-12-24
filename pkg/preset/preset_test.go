@@ -425,6 +425,38 @@ func TestOfficialDocumentationPresetsCatalog(t *testing.T) {
 	}
 }
 
+// TestRoutesMustBePathsWithoutAHost rejects routes that no request could ever match.
+//
+// Purpose: A pasted partner URL passed the vectors made from the same wrong path, and then every signature was refused.
+// Inputs: t.
+// Outputs: None.
+func TestRoutesMustBePathsWithoutAHost(t *testing.T) {
+	t.Parallel()
+	for route, valid := range map[string]bool{
+		"POST /v1.0/bayar":                        true,
+		"POST /v1.0/bayar/":                       true,
+		"POST /v1.0/a..b":                         true,
+		"POST /https://api.bank.co.id/v1.0/bayar": false,
+		"POST //api.bank.co.id/v1.0/bayar":        false,
+		"POST /v1.0/ba yar":                       false,
+		"POST /v1.0/../bayar":                     false,
+		"POST https://api.bank.co.id/v1.0/bayar":  false,
+	} {
+		p, err := preset.ScaffoldPreset(preset.ScaffoldRequest{
+			BankName: "Bank Test", Slug: "bank-test", PaymentMethod: "qris-mpm", Version: "1.0.0", Description: "d", LatestChanges: "c",
+			Source: preset.SourceInfo{Type: preset.SourceOfficialSandboxUAT, Title: "UAT"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The last route is checked as well as the first, which the vectors use.
+		p.Legs.OutboundService.Paths = append(p.Legs.OutboundService.Paths, route)
+		if err := preset.Validate(p); (err == nil) != valid {
+			t.Fatalf("%q: valid=%v, got %v", route, valid, err)
+		}
+	}
+}
+
 // TestSeedDefaultPresetsAndExhaustiveSchemaValidation covers DefaultCommunityPresets, SeedDefaultPresets, and all validator branches.
 //
 // Purpose: Drives internal/preset coverage above 90% by testing idempotent seeding and every schema rejection rule.

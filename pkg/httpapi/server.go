@@ -113,6 +113,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/credentials/{name}/env/{environment}/handoff", s.requireAdmin(s.handleCredentials))
 	s.mux.HandleFunc("GET /v1/credentials/{name}/env/{environment}/public-key", s.requireAdmin(s.handleExportPublicKey))
 	s.mux.HandleFunc("POST /v1/credentials/{name}/env/{environment}/rotate", s.requireAdmin(s.handleRotateCredential))
+	s.mux.HandleFunc("POST /v1/credentials/{name}/env/{environment}/next-rsa-key", s.requireAdmin(s.handlePrepareRSA))
+	s.mux.HandleFunc("DELETE /v1/credentials/{name}/env/{environment}/next-rsa-key", s.requireAdmin(s.handleDiscardRSA))
 	s.mux.HandleFunc("GET /v1/credentials/{name}/env/{environment}/versions", s.requireAdmin(s.handleListVersions))
 	s.mux.HandleFunc("GET /v1/credentials/{name}/env/{environment}/usage", s.requireAdmin(s.handleCredentialUsage))
 	s.mux.HandleFunc("POST /v1/credentials/{name}/env/{environment}/versions/{version}/retire", s.requireAdmin(s.handleRetireVersion))
@@ -461,6 +463,40 @@ func (s *Server) handleRotateCredential(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// handlePrepareRSA handles `POST /v1/credentials/{name}/env/{environment}/next-rsa-key`.
+//
+// Purpose: Generates our next RSA key and returns its public part; the current key keeps signing until a rotation with
+// activatePreparedRsa.
+// Inputs: w, r (JSON PrepareRSARequest).
+// Outputs: HTTP 201 key JSON (public part only), or error.
+func (s *Server) handlePrepareRSA(w http.ResponseWriter, r *http.Request) {
+	var req engine.PrepareRSARequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	req.Actor = actorOf(r, req.Actor)
+	key, err := s.engine.PrepareOutboundRSA(r.Context(), r.PathValue("name"), r.PathValue("environment"), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, key)
+}
+
+// handleDiscardRSA handles `DELETE /v1/credentials/{name}/env/{environment}/next-rsa-key`.
+//
+// Purpose: Deletes the prepared RSA key.
+// Inputs: w, r.
+// Outputs: HTTP 200 JSON confirmation, or error.
+func (s *Server) handleDiscardRSA(w http.ResponseWriter, r *http.Request) {
+	if err := s.engine.DiscardPreparedRSA(r.Context(), r.PathValue("name"), r.PathValue("environment"), actorOf(r, "")); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "DISCARDED"})
 }
 
 // handleListCredentials handles `GET /v1/credentials`.

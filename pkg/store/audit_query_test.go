@@ -57,6 +57,18 @@ func TestQueryAuditEventsPagesThroughAdminChanges(t *testing.T) {
 	if want := []string{"E1", "E11", "E13", "E16", "E18", "E3", "E6", "E8"}; !slices.Equal(admin, want) {
 		t.Fatalf("administrative changes: %v", admin)
 	}
+	for i, result := range []string{"VALID", "INVALID_SIGNATURE", "SCOPE_DENIED"} {
+		if err := st.AppendAuditEvent(ctx, store.AuditEventRecord{
+			OccurredAt: at.Add(-time.Hour), Actor: "a", Action: fmt.Sprint("R", i), ConnectionAlias: "conn", Direction: store.DirectionInbound, Result: result,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failed := read(store.AuditQuery{Limit: 1, FailedOnly: true})
+	slices.Sort(failed)
+	if want := []string{"R1", "R2"}; !slices.Equal(failed, want) {
+		t.Fatalf("failed events: %v", failed)
+	}
 	if page, err := st.QueryAuditEvents(ctx, store.AuditQuery{Before: "00000000-0000-0000-0000-000000000000"}); err != nil || len(page) != 0 {
 		t.Fatalf("unknown cursor: %d events, %v", len(page), err)
 	}
