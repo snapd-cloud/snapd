@@ -509,6 +509,19 @@ func (s *PostgresStore) SetCredentialConnectionsEnvStatus(ctx context.Context, c
 	return mapDBError(err)
 }
 
+// SetAntiReplayWindow sets how old an inbound X-TIMESTAMP may be on every connection of the tenant.
+//
+// Purpose: Lets a host with one policy for all connections apply it to those that already exist.
+// Inputs: ctx (tenant context), seconds.
+// Outputs: nil, or error.
+func (s *PostgresStore) SetAntiReplayWindow(ctx context.Context, seconds int) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE connections SET anti_replay_window_sec = $2, updated_at = NOW()
+		WHERE tenant_id = $1 AND anti_replay_window_sec <> $2
+	`, TenantFromContext(ctx), seconds)
+	return mapDBError(err)
+}
+
 // SetConnectionBaseURL stores or clears a connection's own partner base URL for one environment.
 //
 // Purpose: Lets one service of a bank use a different host than the credential's default.

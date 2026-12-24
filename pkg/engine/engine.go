@@ -616,6 +616,22 @@ func (e *Engine) RevokeAppAPIKey(ctx context.Context, id string) error {
 	return nil
 }
 
+// SetAntiReplayWindow sets how old an inbound X-TIMESTAMP may be on every connection of the tenant.
+//
+// Purpose: A host with one policy for the whole workspace changes it for existing connections too.
+// Inputs: ctx (tenant context), seconds (at least 1).
+// Outputs: nil, or ErrInvalidRequest.
+func (e *Engine) SetAntiReplayWindow(ctx context.Context, seconds int) error {
+	if seconds < 1 {
+		return fmt.Errorf("%w: the anti-replay window must be at least 1 second", ErrInvalidRequest)
+	}
+	if err := e.store.SetAntiReplayWindow(ctx, seconds); err != nil {
+		return err
+	}
+	e.accel.invalidateAll()
+	return nil
+}
+
 // ListActivityLogs retrieves recent redacted (`0 SECRET LOGGED`) cryptographic and administrative activity logs.
 //
 // Purpose: Powers activity and mismatch diagnosis inspection (`FR-18`).
