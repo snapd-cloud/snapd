@@ -1,6 +1,7 @@
 package engine_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"github.com/snapd-cloud/snapd/pkg/engine"
 	"github.com/snapd-cloud/snapd/pkg/preset"
 	"github.com/snapd-cloud/snapd/pkg/provider"
+	"github.com/snapd-cloud/snapd/pkg/store"
 )
 
 // TestGeneratedCallback verifies generated material with a simulated bank.
@@ -160,5 +162,31 @@ func TestCredentialConflictBeforeProvisioning(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// TestGeneratedCredentialsNameTheirActor checks who the audit event names.
+//
+// Purpose: An embedding service passes the person who asked; the standalone daemon keeps "admin".
+// Inputs: t; one issuance with an actor and one without, for two environments.
+// Outputs: Fails on another actor, or when the administrative log misses the event.
+func TestGeneratedCredentialsNameTheirActor(t *testing.T) {
+	ctx := t.Context()
+	e, _ := setupTestEngine(t, filepath.Join("..", "..", "presets", "banks"))
+	if _, err := e.SyncCatalogToStore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.CreateConnection(ctx, engine.CreateConnectionRequest{Alias: "named", BankSlug: "nobu", PaymentMethod: "qris-mpm", PresetVersion: "1.4.5"}); err != nil {
+		t.Fatal(err)
+	}
+	for env, actor := range map[string]string{store.EnvSandbox: "ops@example.test", store.EnvProduction: ""} {
+		if _, err := e.GenerateCredentials(ctx, "named", env, engine.GenerateCredentialsRequest{GenerateClientKey: true, Actor: actor}); err != nil {
+			t.Fatal(err)
+		}
+		events, err := e.QueryActivityLogs(ctx, store.AuditQuery{ConnectionAlias: "named", AdminOnly: true, Limit: 1})
+		if err != nil || len(events) != 1 || events[0].Action != "CREDENTIALS_GENERATED" || events[0].Actor != cmp.Or(actor, "admin") {
+			t.Fatalf("%s: %+v, %v", env, events, err)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

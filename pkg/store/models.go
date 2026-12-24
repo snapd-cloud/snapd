@@ -333,3 +333,14 @@ type AuditEventRecord struct {
 	DiagnosisHint   string    `json:"diagnosisHint,omitempty"`
 	LatencyMs       int64     `json:"latencyMs"`
 }
+
+// AuditQuery selects one page of a tenant's audit events.
+type AuditQuery struct {
+	// ConnectionAlias limits the page to one connection or credential; "" means all.
+	ConnectionAlias string
+	// AdminOnly leaves out sign and verify calls.
+	AdminOnly bool
+	// Before is the ID of the last event of the previous page; "" starts at the newest event.
+	Before string
+	Limit  int
+}
