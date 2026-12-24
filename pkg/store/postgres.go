@@ -882,10 +882,13 @@ func (s *PostgresStore) ListAuditEvents(ctx context.Context, connectionAlias str
 // Outputs: []AuditEventRecord ordered newest first, empty for an unknown cursor, or error.
 func (s *PostgresStore) QueryAuditEvents(ctx context.Context, q AuditQuery) ([]AuditEventRecord, error) {
 	lim := min(max(cmp.Or(q.Limit, 50), 1), 500)
-	// Written into the statement, not passed as a parameter, so the planner can use idx_audit_events_admin.
+	// Written into the statement, not passed as a parameter, so the planner can use the partial indexes.
 	filter := ""
 	if q.AdminOnly {
 		filter = ` AND direction IN ('ADMIN', 'CATALOG')`
+	}
+	if q.FailedOnly {
+		filter += ` AND result NOT IN ('OK', 'VALID')`
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, tenant_id, occurred_at, app_api_key_id, actor, action, connection_alias,

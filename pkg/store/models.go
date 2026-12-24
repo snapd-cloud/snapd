@@ -342,6 +342,8 @@ type AuditQuery struct {
 	ConnectionAlias string
 	// AdminOnly leaves out sign and verify calls.
 	AdminOnly bool
+	// FailedOnly keeps only events whose result is neither OK (signing and changes) nor VALID (verification).
+	FailedOnly bool
 	// Before is the ID of the last event of the previous page; "" starts at the newest event.
 	Before string
 	Limit  int
