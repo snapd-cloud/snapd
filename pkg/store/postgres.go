@@ -872,16 +872,31 @@ func (s *PostgresStore) AppendAuditEventsBatch(ctx context.Context, events []Aud
 // Inputs: ctx (request context), connectionAlias (optional filter), limit (max rows, defaulted to 50).
 // Outputs: []AuditEventRecord slice ordered newest first, or error.
 func (s *PostgresStore) ListAuditEvents(ctx context.Context, connectionAlias string, limit int) ([]AuditEventRecord, error) {
-	lim := min(max(cmp.Or(limit, 50), 1), 500)
+	return s.QueryAuditEvents(ctx, AuditQuery{ConnectionAlias: connectionAlias, Limit: limit})
+}
+
+// QueryAuditEvents retrieves one page of the tenant's audit events.
+//
+// Purpose: Reads the whole log page by page, and administrative changes without the runtime events between them.
+// Inputs: ctx (tenant context), q (filter, cursor and page size; Limit defaults to 50 and is capped at 500).
+// Outputs: []AuditEventRecord ordered newest first, empty for an unknown cursor, or error.
+func (s *PostgresStore) QueryAuditEvents(ctx context.Context, q AuditQuery) ([]AuditEventRecord, error) {
+	lim := min(max(cmp.Or(q.Limit, 50), 1), 500)
+	// Written into the statement, not passed as a parameter, so the planner can use idx_audit_events_admin.
+	filter := ""
+	if q.AdminOnly {
+		filter = ` AND direction IN ('ADMIN', 'CATALOG')`
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, tenant_id, occurred_at, app_api_key_id, actor, action, connection_alias,
 		       environment, direction, method_path, key_version, result, reason_code,
 		       diagnosis_hint, latency_ms
 		FROM audit_events
 		WHERE tenant_id = $1 AND ($2 = '' OR connection_alias = $2)
-		ORDER BY occurred_at DESC
+		  AND ($4 = '' OR (occurred_at, id) < (SELECT occurred_at, id FROM audit_events WHERE tenant_id = $1 AND id = NULLIF($4, '')::uuid))`+filter+`
+		ORDER BY occurred_at DESC, id DESC
 		LIMIT $3
-	`, TenantFromContext(ctx), strings.TrimSpace(connectionAlias), lim)
+	`, TenantFromContext(ctx), strings.TrimSpace(q.ConnectionAlias), lim, q.Before)
 	if err != nil {
 		return nil, err
 	}

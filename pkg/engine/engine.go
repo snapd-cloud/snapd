@@ -622,6 +622,15 @@ func (e *Engine) ListActivityLogs(ctx context.Context, connectionAlias string, l
 	return e.store.ListAuditEvents(ctx, connectionAlias, limit)
 }
 
+// QueryActivityLogs retrieves one page of the activity log, optionally only administrative changes.
+//
+// Purpose: Lets a busy tenant read who changed what without paging through every sign and verify.
+// Inputs: ctx (tenant context), q (filter, cursor and page size).
+// Outputs: []store.AuditEventRecord, newest first, or error.
+func (e *Engine) QueryActivityLogs(ctx context.Context, q store.AuditQuery) ([]store.AuditEventRecord, error) {
+	return e.store.QueryAuditEvents(ctx, q)
+}
+
 // SignedOutboundResponse returns the resolved Bank URL and complete SNAP BI headers ready to send over HTTPS.
 type SignedOutboundResponse struct {
 	URL         string            `json:"url"`

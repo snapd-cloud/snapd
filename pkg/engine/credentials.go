@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"uuid"
 
 	"github.com/snapd-cloud/snapd/pkg/store"
@@ -22,6 +23,8 @@ type GenerateCredentialsRequest struct {
 	// EscrowOutboundRSA generates the RSA key in Escrow mode (sealed to the Recovery Key); fixed for the key's life.
 	EscrowOutboundRSA bool `json:"escrowOutboundRsa,omitzero"`
 	RSABits           int  `json:"rsaBits,omitzero"`
+	// Actor is who the audit event names ("admin" when empty). The embedding service sets it; a request body cannot.
+	Actor string `json:"-"`
 }
 
 // PartnerCredentials deliberately excludes the callback secret.
@@ -123,7 +126,7 @@ func issuanceConflict(cur store.CredentialVersionRecord, req GenerateCredentials
 // GenerateCredentials issues selected bank-facing credentials once.
 //
 // Purpose: Bootstrap a PJP before receiving outbound credentials from the bank.
-// Inputs: Tenant context, credential name, environment and explicitly requested roles.
+// Inputs: Tenant context, credential name, environment, explicitly requested roles and the actor for the audit event.
 // Outputs: Newly issued data only after atomic commit, or no material on error.
 func (e *Engine) GenerateCredentials(ctx context.Context, name, env string, req GenerateCredentialsRequest) (IssuedCredentials, error) {
 	cred, err := e.CheckCredentialIssuance(ctx, name, env, req)
@@ -131,6 +134,7 @@ func (e *Engine) GenerateCredentials(ctx context.Context, name, env string, req 
 		return IssuedCredentials{}, err
 	}
 	out := IssuedCredentials{PartnerCredentials: PartnerCredentials{Credential: cred.Name, Environment: env}}
+	actor := cmp.Or(strings.TrimSpace(req.Actor), "admin")
 	var keys []store.KeyVersionRecord
 	if req.GenerateClientKey {
 		if out.InboundClientKey, err = generateClientKey(req.ClientKeyGenerator); err != nil {
@@ -169,7 +173,7 @@ func (e *Engine) GenerateCredentials(ctx context.Context, name, env string, req 
 		Environment:  env,
 		NewKeys:      keys,
 		Now:          e.now(),
-		Actor:        "admin",
+		Actor:        actor,
 		Apply: func(cur store.CredentialVersionRecord, _ bool) (store.CredentialVersionRecord, bool, error) {
 			if issuanceConflict(cur, req) {
 				return cur, false, ErrConflict
@@ -193,7 +197,7 @@ func (e *Engine) GenerateCredentials(ctx context.Context, name, env string, req 
 		return IssuedCredentials{}, err
 	}
 	e.accel.invalidateAll()
-	e.auditCredential(ctx, "admin", "CREDENTIALS_GENERATED", cred.Name, env, 0, "")
+	e.auditCredential(ctx, actor, "CREDENTIALS_GENERATED", cred.Name, env, 0, "")
 	return out, nil
 }
 
