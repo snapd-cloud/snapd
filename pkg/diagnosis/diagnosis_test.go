@@ -27,7 +27,7 @@ func TestDiagnoseValidationError(t *testing.T) {
 			name:     "expired timestamp",
 			err:      canonical.ErrTimestampOutOfWindow,
 			wantCode: diagnosis.ReasonTimestampOutOfWindow,
-			wantSub:  "X-TIMESTAMP melewati batas anti-replay",
+			wantSub:  "X-TIMESTAMP melewati batas anti-replay (+/- 300 detik dari waktu server)",
 		},
 		{
 			name:     "invalid timestamp format",
@@ -145,7 +145,7 @@ func TestDiagnoseSignatureMismatchProbes(t *testing.T) {
 	resFallback := diagnosis.DiagnoseSignatureMismatch("/v1.0/qr/qr-mpm-notify/", canonical.BodyModeJSONCompactUTF8, func(string, string) bool {
 		return false
 	})
-	if resFallback.Code != diagnosis.ReasonInvalidSignature || strings.Contains(resFallback.Hint, secretCanary) {
+	if resFallback.Code != diagnosis.ReasonInvalidSignature || strings.Contains(resFallback.Hint, secretCanary) || strings.Contains(resFallback.Hint, "VERIFY_ONLY") {
 		t.Fatalf("unexpected fallback diagnosis: %+v", resFallback)
 	}
 }

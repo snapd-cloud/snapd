@@ -52,37 +52,37 @@ func FromValidationError(err error, antiReplayWindow time.Duration) Result {
 	case errors.Is(err, canonical.ErrTimestampOutOfWindow):
 		return Result{
 			Code: ReasonTimestampOutOfWindow,
-			Hint: fmt.Sprintf("Header X-TIMESTAMP melewati batas anti-replay (+/- %s dari waktu server).", antiReplayWindow),
+			Hint: fmt.Sprintf("X-TIMESTAMP melewati batas anti-replay (+/- %d detik dari waktu server). Periksa jam server pengirim.", int(antiReplayWindow.Seconds())),
 		}
 	case errors.Is(err, canonical.ErrInvalidTimestamp):
 		return Result{
 			Code: ReasonInvalidTimestamp,
-			Hint: "Header X-TIMESTAMP kosong atau bukan format ISO-8601 dengan offset zona waktu (contoh: 2026-12-19T11:58:39+07:00).",
+			Hint: "X-TIMESTAMP kosong atau tidak berformat ISO-8601 dengan zona waktu (contoh: 2026-12-19T11:58:39+07:00).",
 		}
 	case errors.Is(err, canonical.ErrTrailingSlashRequired):
 		return Result{
 			Code: ReasonTrailingSlashMissing,
-			Hint: "Path masuk kurang trailing \"/\" di akhir URL sesuai aturan preset bank.",
+			Hint: "Path yang diterima tidak punya trailing \"/\", padahal preset mewajibkannya.",
 		}
 	case errors.Is(err, canonical.ErrPayloadTooLarge):
 		return Result{
 			Code: ReasonPayloadTooLarge,
-			Hint: "Ukuran HTTP body melebihi batas ukuran maksimum yang diizinkan profil.",
+			Hint: "Body request melebihi batas ukuran yang diizinkan preset.",
 		}
 	case errors.Is(err, canonical.ErrInvalidJSONBody):
 		return Result{
 			Code: ReasonInvalidJSONBody,
-			Hint: "Payload bukan JSON UTF-8 yang valid atau memuat duplikasi key objek JSON.",
+			Hint: "Body bukan JSON UTF-8 yang valid, atau ada key yang muncul dua kali.",
 		}
 	case errors.Is(err, canonical.ErrInvalidRelativeURL):
 		return Result{
 			Code: ReasonInvalidURL,
-			Hint: "Relative URL tidak valid (harus diawali '/' tunggal tanpa host atau path traversal '../').",
+			Hint: "Relative URL tidak valid. Path harus diawali satu '/', tanpa host dan tanpa '../'.",
 		}
 	default:
 		return Result{
 			Code: ReasonMissingRequiredField,
-			Hint: "Header atau komponen wajib SNAP (seperti X-CLIENT-KEY, Authorization, atau custom header) belum lengkap.",
+			Hint: "Header atau komponen wajib SNAP belum lengkap. Periksa X-CLIENT-KEY, Authorization, dan header khusus dari preset.",
 		}
 	}
 }
@@ -104,20 +104,20 @@ func DiagnosePathMismatch(method, rawPath string, allowedRoutes []string) Result
 		if pathOnly+"/" == allowPath {
 			return Result{
 				Code: ReasonTrailingSlashMissing,
-				Hint: fmt.Sprintf("Path masuk kurang trailing \"/\" di akhir URL (diterima %q, preset mewajibkan %q).", pathOnly, allowPath),
+				Hint: fmt.Sprintf("Path yang diterima tidak punya trailing \"/\" (diterima %q, seharusnya %q).", pathOnly, allowPath),
 			}
 		}
 		if strings.TrimSuffix(pathOnly, "/") == allowPath && strings.HasSuffix(pathOnly, "/") {
 			return Result{
 				Code: ReasonTrailingSlashUnexpected,
-				Hint: fmt.Sprintf("Path masuk memiliki trailing \"/\" berlebih (diterima %q, preset mengharapkan %q).", pathOnly, allowPath),
+				Hint: fmt.Sprintf("Path yang diterima kelebihan trailing \"/\" (diterima %q, seharusnya %q).", pathOnly, allowPath),
 			}
 		}
 	}
 
 	return Result{
 		Code: ReasonPathNotAllowed,
-		Hint: fmt.Sprintf("Kombinasi method dan path %q tidak terdaftar pada allowlist endpoint preset bank.", normMethod+" "+pathOnly),
+		Hint: fmt.Sprintf("Method dan path %q tidak terdaftar di preset.", normMethod+" "+pathOnly),
 	}
 }
 
@@ -146,27 +146,27 @@ func DiagnoseSignatureMismatch(rawPath string, configuredBodyMode string, probe 
 		if probe(probePath, configuredBodyMode) {
 			return Result{
 				Code: ReasonInvalidSignature,
-				Hint: fmt.Sprintf("X-SIGNATURE cocok bila menggunakan path %q — periksa aturan trailing \"/\" antara gateway dan pengirim.", toggledPath),
+				Hint: fmt.Sprintf("X-SIGNATURE cocok jika path-nya %q. Periksa trailing \"/\" di gateway dan di sisi pengirim.", toggledPath),
 			}
 		}
 
 		if configuredBodyMode == canonical.BodyModeJSONCompactUTF8 && probe(rawPath, canonical.BodyModeRawBytesUnminified) {
 			return Result{
 				Code: ReasonInvalidSignature,
-				Hint: "Pengirim menghitung hash atas raw body tanpa minifikasi JSON; pertimbangkan mode bodyCanonicalization: raw_bytes_unminified.",
+				Hint: "Pengirim menghitung hash dari body mentah tanpa meringkas JSON. Pertimbangkan bodyCanonicalization: raw_bytes_unminified.",
 			}
 		}
 
 		if configuredBodyMode == canonical.BodyModeRawBytesUnminified && probe(rawPath, canonical.BodyModeJSONCompactUTF8) {
 			return Result{
 				Code: ReasonInvalidSignature,
-				Hint: "Pengirim melakukan minifikasi JSON sebelum SHA-256; pertimbangkan mode bodyCanonicalization: json_compact_utf8.",
+				Hint: "Pengirim meringkas JSON sebelum menghitung SHA-256. Pertimbangkan bodyCanonicalization: json_compact_utf8.",
 			}
 		}
 	}
 
 	return Result{
 		Code: ReasonInvalidSignature,
-		Hint: "X-SIGNATURE tidak cocok dengan kunci/secret aktif ( maupun kunci masa transisi VERIFY_ONLY). Pastikan pasangan kunci, Access Token, dan urutan StringToSign sesuai environment.",
+		Hint: "X-SIGNATURE tidak cocok dengan kunci aktif maupun kunci lama yang masih dalam masa transisi. Periksa pasangan kunci, access token, dan urutan StringToSign untuk environment ini.",
 	}
 }

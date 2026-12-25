@@ -1010,7 +1010,7 @@ func (e *Engine) VerifyInbound(ctx context.Context, rawAPIKey string, req Verify
 	if strings.TrimSpace(sigHeader) == "" {
 		diag := diagnosis.Result{
 			Code: diagnosis.ReasonMissingRequiredField,
-			Hint: fmt.Sprintf("Header signature %q tidak ditemukan pada request masuk.", profile.WireRules.Headers.Signature),
+			Hint: fmt.Sprintf("Header signature %q tidak ada di request yang diterima.", profile.WireRules.Headers.Signature),
 		}
 		_ = e.recordInboundAudit(ctx, apiKey, conn.Alias, action, method, rawPath, 0, diag, start)
 		return VerifyInboundResponse{
@@ -1035,7 +1035,7 @@ func (e *Engine) VerifyInbound(ctx context.Context, rawAPIKey string, req Verify
 		if len(candidates) == 0 {
 			diag := diagnosis.Result{
 				Code: diagnosis.ReasonMissingRequiredField,
-				Hint: fmt.Sprintf("Header %s tidak sesuai dengan Inbound Client Key yang terdaftar pada environment %s.", profile.WireRules.Headers.B2BClientKey, apiKey.Environment),
+				Hint: fmt.Sprintf("Nilai header %s tidak cocok dengan X-CLIENT-KEY callback yang terdaftar di environment %s.", profile.WireRules.Headers.B2BClientKey, apiKey.Environment),
 			}
 			_ = e.recordInboundAudit(ctx, apiKey, conn.Alias, action, method, rawPath, 0, diag, start)
 			return VerifyInboundResponse{
@@ -1096,7 +1096,7 @@ func (e *Engine) VerifyInbound(ctx context.Context, rawAPIKey string, req Verify
 	if malformedSig {
 		diag := diagnosis.Result{
 			Code: diagnosis.ReasonMalformedSignature,
-			Hint: "Nilai X-SIGNATURE bukan format Base64 yang valid.",
+			Hint: "Nilai X-SIGNATURE bukan Base64 yang valid.",
 		}
 		_ = e.recordInboundAudit(ctx, apiKey, conn.Alias, action, method, rawPath, 0, diag, start)
 		return VerifyInboundResponse{
